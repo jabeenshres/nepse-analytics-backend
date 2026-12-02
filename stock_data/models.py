@@ -496,6 +496,15 @@ class FloorsheetData(models.Model):
                 fields=['stock', 'seller_broker', '-transaction_date', '-transaction_no'],
                 name='fs_stock_seller_date_idx',
             ),
+            # Market-wide broker analytics: one broker over a date range.
+            models.Index(
+                fields=['buyer_broker', '-transaction_date'],
+                name='fs_buyer_date_idx',
+            ),
+            models.Index(
+                fields=['seller_broker', '-transaction_date'],
+                name='fs_seller_date_idx',
+            ),
         ]
 
     def __str__(self):

@@ -43,6 +43,10 @@ from .nepse_indices_views import (
     NepseIndicesCompareView,
     NepseIndicesListView,
 )
+from .broker_analytics_views import (
+    BrokerAnalyticsDetailView,
+    BrokerAnalyticsLeaderboardView,
+)
 
 router_stock_data = DefaultRouter()
 router_stock_data.register(r"entries", StockDataViewSet, basename="stock-data-entry")
@@ -92,6 +96,18 @@ urlpatterns = [
     
     # Lightweight stock index for autocomplete
     path('symbols/', StockSymbolsView.as_view(), name='stock-symbols'),
+
+    # Market-wide broker analytics
+    path(
+        'broker-analytics/leaderboard/',
+        BrokerAnalyticsLeaderboardView.as_view(),
+        name='broker-analytics-leaderboard',
+    ),
+    path(
+        'broker-analytics/detail/',
+        BrokerAnalyticsDetailView.as_view(),
+        name='broker-analytics-detail',
+    ),
 
     # Floorsheet data endpoints
     path('floorsheet/upload/', FloorsheetUploadView.as_view(), name='floorsheet-upload'),
