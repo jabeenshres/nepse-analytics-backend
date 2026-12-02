@@ -169,6 +169,11 @@ USE_TZ = True
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
+# User-uploaded files. Django only serves these in DEBUG; in production Nginx
+# serves /media/ via an alias (see deploy/nginx-api.conf and nginx-web.conf).
+MEDIA_URL = '/media/'
+MEDIA_ROOT = BASE_DIR / 'media'
+
 STORAGES = {
     'default': {
         'BACKEND': 'django.core.files.storage.FileSystemStorage',
