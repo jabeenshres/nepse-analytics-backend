@@ -20,6 +20,7 @@ from django.contrib.auth import get_user_model
 
 from .broker_holdings import compute_broker_holdings, compute_baseline
 from .floorsheet_scraper import MerolaganiFloorsheetScraper
+from .floorsheet_views import StockSymbolsView
 from .models import FloorsheetData, Stock, StockData
 from .nepse_calendar import (
     NEPSE_MON_FRI_START,
@@ -748,6 +749,39 @@ class StockSymbolsViewTests(TestCase):
         payload = response.json()
 
         self.assertEqual(response.status_code, 200)
+        self.assertIn('TEST', payload['suggested'])
+
+    @mock.patch(
+        'stock_data.floorsheet_views.cache.get',
+        side_effect=PermissionError('cache denied'),
+    )
+    def test_cache_read_failure_still_returns_the_index(self, _cache_get):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['count'], 1)
+
+    @mock.patch(
+        'stock_data.floorsheet_views.cache.set',
+        side_effect=PermissionError('cache denied'),
+    )
+    def test_cache_write_failure_still_returns_the_index(self, _cache_set):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['count'], 1)
+
+    @mock.patch.object(
+        StockSymbolsView,
+        '_suggested_symbols',
+        side_effect=RuntimeError('suggestion query failed'),
+    )
+    def test_suggestion_failure_falls_back_to_the_index(self, _suggested):
+        response = self.client.get(self.url)
+        payload = response.json()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(payload['symbols'][0]['symbol'], 'TEST')
         self.assertIn('TEST', payload['suggested'])
 
     def test_requires_authentication(self):

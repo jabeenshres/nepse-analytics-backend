@@ -1,5 +1,9 @@
+import logging
+
 from django.apps import AppConfig
 from django.db.backends.signals import connection_created
+
+logger = logging.getLogger(__name__)
 
 
 class StockDataConfig(AppConfig):
@@ -21,7 +25,13 @@ def _set_sqlite_pragmas(sender, connection, **kwargs):
     """
     if connection.vendor != 'sqlite':
         return
-    with connection.cursor() as cursor:
-        cursor.execute('PRAGMA journal_mode=WAL;')
-        cursor.execute('PRAGMA synchronous=NORMAL;')
-        cursor.execute('PRAGMA cache_size=-64000;')
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute('PRAGMA journal_mode=WAL;')
+            cursor.execute('PRAGMA synchronous=NORMAL;')
+            cursor.execute('PRAGMA cache_size=-64000;')
+    except Exception as exc:  # noqa: BLE001 - never break the connection
+        # A read-only database (wrong file ownership, full disk, etc.) must not
+        # take down every request. Reads still work; writes will surface their
+        # own error at the call site.
+        logger.warning('Could not apply SQLite pragmas: %s', exc)
