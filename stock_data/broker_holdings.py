@@ -122,11 +122,10 @@ def resolve_date_range(
     elif preset == 'today':
         start = end
     elif preset == 'yesterday':
-        previous = (
-            FloorsheetData.objects.filter(
-                stock=stock, transaction_date__lt=latest_date
-            ).aggregate(latest=Max('transaction_date'))['latest']
-        )
+        prior = FloorsheetData.objects.filter(transaction_date__lt=latest_date)
+        if stock is not None:
+            prior = prior.filter(stock=stock)
+        previous = prior.aggregate(latest=Max('transaction_date'))['latest']
         if previous is None:
             start = end
         else:

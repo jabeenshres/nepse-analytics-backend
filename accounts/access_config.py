@@ -18,7 +18,7 @@ FEATURES = {
     'top_stocks': {'label': 'Top Stocks', 'path': '/TopStocks'},
     'indices': {'label': 'NEPSE Indices', 'path': '/Indices'},
     'screener': {'label': 'Screener', 'path': '/Screener'},
-    'broker_holdings': {'label': 'Broker Holdings', 'path': '/BrokerHoldings'},
+    'broker_holdings': {'label': 'Broker Analytics', 'path': '/BrokerHoldings'},
     'floorsheet': {'label': 'Floorsheet', 'path': '/Floorsheet'},
     'download': {'label': 'Download Data', 'path': '/Download'},
     'users': {'label': 'Users', 'path': '/Users'},

@@ -909,6 +909,111 @@ class FloorsheetDataViewTests(TestCase):
         self.assertEqual(response.status_code, 400)
 
 
+class BrokerAnalyticsTests(TestCase):
+    """Market-wide broker leaderboard and per-broker detail."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.user = get_user_model().objects.create_user(
+            username='broker_analytics_user', password='pass1234', role='user'
+        )
+        self.client.force_authenticate(user=self.user)
+
+        self.stock_a = make_stock(symbol='AAA', security_id=9101)
+        self.stock_b = make_stock(symbol='BBB', security_id=9102)
+
+        self.d1 = date(2026, 1, 5)
+        self.d2 = date(2026, 1, 6)
+
+        # Broker 1 buys 150 on day 1, sells 200 on day 2.
+        add_trade(self.stock_a, self.d1, 1, buyer=1, seller=2, quantity=100)
+        add_trade(self.stock_a, self.d1, 2, buyer=1, seller=3, quantity=50)
+        add_trade(self.stock_a, self.d2, 3, buyer=3, seller=1, quantity=200)
+        # Broker 1 also buys a little of stock B.
+        add_trade(self.stock_b, self.d1, 4, buyer=1, seller=3, quantity=10)
+
+        self.leaderboard_url = reverse('broker-analytics-leaderboard')
+        self.detail_url = reverse('broker-analytics-detail')
+
+    def test_leaderboard_totals_and_turnover_sort(self):
+        payload = self.client.get(self.leaderboard_url, {
+            'start_date': '2026-01-05',
+            'end_date': '2026-01-06',
+            'sort': 'turnover',
+        }).json()
+
+        self.assertEqual(payload['preset'], 'custom')
+        self.assertEqual(payload['date_range']['start'], '2026-01-05')
+        self.assertEqual(payload['date_range']['end'], '2026-01-06')
+        self.assertEqual(payload['count'], 3)
+
+        first = payload['brokers'][0]
+        self.assertEqual(first['broker'], 1)
+        self.assertEqual(first['rank'], 1)
+        self.assertEqual(first['bought_qty'], 160)
+        self.assertEqual(first['sold_qty'], 200)
+        self.assertEqual(first['net_qty'], -40)
+        self.assertEqual(first['gross_qty'], 360)
+        self.assertEqual(first['stocks_traded'], 2)
+
+    def test_leaderboard_net_sort(self):
+        payload = self.client.get(
+            self.leaderboard_url, {'preset': 'latest_30', 'sort': 'net'}
+        ).json()
+
+        # Broker 3 net +150, broker 1 net -40, broker 2 net -100.
+        self.assertEqual(payload['brokers'][0]['broker'], 3)
+
+    def test_detail_top_buys_sells_and_net(self):
+        payload = self.client.get(self.detail_url, {
+            'broker': '1',
+            'preset': 'latest_30',
+            'metric': 'quantity',
+        }).json()
+
+        self.assertEqual(payload['broker'], 1)
+        self.assertEqual(payload['summary']['bought_qty'], 160)
+        self.assertEqual(payload['summary']['sold_qty'], 200)
+        self.assertEqual(payload['summary']['stocks_traded'], 2)
+
+        self.assertEqual(payload['top_buys'][0]['symbol'], 'AAA')
+        self.assertEqual(payload['top_buys'][0]['bought_qty'], 150)
+        self.assertEqual(payload['top_sells'][0]['symbol'], 'AAA')
+        self.assertEqual(payload['top_net'][0]['symbol'], 'AAA')
+        self.assertEqual(payload['top_net'][0]['net_qty'], -50)
+
+    def test_detail_metric_amount(self):
+        payload = self.client.get(self.detail_url, {
+            'broker': '1',
+            'preset': 'latest_30',
+            'metric': 'amount',
+        }).json()
+
+        self.assertEqual(payload['metric'], 'amount')
+        self.assertTrue(payload['top_buys'][0]['bought_amount'] >= 0)
+
+    def test_today_and_yesterday_presets(self):
+        today = self.client.get(
+            self.leaderboard_url, {'preset': 'today'}
+        ).json()
+        yesterday = self.client.get(
+            self.leaderboard_url, {'preset': 'yesterday'}
+        ).json()
+
+        self.assertEqual(today['date_range']['start'], '2026-01-06')
+        self.assertEqual(yesterday['date_range']['start'], '2026-01-05')
+
+    def test_broker_is_required_for_detail(self):
+        response = self.client.get(self.detail_url, {'preset': 'today'})
+        self.assertEqual(response.status_code, 400)
+
+    def test_invalid_preset_returns_400(self):
+        response = self.client.get(
+            self.leaderboard_url, {'preset': 'fortnight'}
+        )
+        self.assertEqual(response.status_code, 400)
+
+
 class NepseCalendarTests(SimpleTestCase):
     """
     The Nepal trading week changed on 2026-04-06: Sun-Thu (closed Fri/Sat) became
