@@ -34,6 +34,7 @@ from .floorsheet_views import (
     FloorsheetAnalysisView,
     BrokerActivityView,
     BrokerHoldingsView,
+    StockSymbolsView,
 )
 from .nepse_indices_views import (
     NepseIndicesScrapeView,
@@ -89,6 +90,9 @@ urlpatterns = [
     path('trades/', include(router_trades.urls)),
     path('portfolio-performance/', PortfolioPerformanceView.as_view(), name='portfolio-performance'),
     
+    # Lightweight stock index for autocomplete
+    path('symbols/', StockSymbolsView.as_view(), name='stock-symbols'),
+
     # Floorsheet data endpoints
     path('floorsheet/upload/', FloorsheetUploadView.as_view(), name='floorsheet-upload'),
     path('floorsheet/scrape/', FloorsheetScrapeView.as_view(), name='floorsheet-scrape'),

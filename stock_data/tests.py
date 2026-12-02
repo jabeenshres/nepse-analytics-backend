@@ -12,7 +12,7 @@ import os
 from unittest import mock
 
 from django.core.management import call_command
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from rest_framework.test import APIClient
 
@@ -621,6 +621,124 @@ class BrokerHoldingsViewTests(TestCase):
         })
 
         self.assertEqual(response.status_code, 200)
+
+    # --- Date presets -------------------------------------------------------
+
+    def test_preset_today_uses_the_latest_session(self):
+        response = self.client.get(self.url, {
+            'symbol': 'TEST', 'preset': 'today',
+        })
+        payload = response.json()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(payload['preset'], 'today')
+        self.assertEqual(payload['date_range']['start'], '2026-01-06')
+        self.assertEqual(payload['date_range']['end'], '2026-01-06')
+
+    def test_preset_yesterday_uses_previous_session_with_data(self):
+        response = self.client.get(self.url, {
+            'symbol': 'TEST', 'preset': 'yesterday',
+        })
+        payload = response.json()
+
+        self.assertEqual(payload['date_range']['start'], '2026-01-05')
+        self.assertEqual(payload['date_range']['end'], '2026-01-05')
+
+    def test_invalid_preset_returns_400(self):
+        response = self.client.get(self.url, {
+            'symbol': 'TEST', 'preset': 'fortnight',
+        })
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('preset', response.json()['error'].lower())
+
+    def test_custom_preset_requires_both_dates(self):
+        response = self.client.get(self.url, {
+            'symbol': 'TEST', 'preset': 'custom',
+        })
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_explicit_dates_imply_custom(self):
+        response = self.client.get(self.url, {
+            'symbol': 'TEST',
+            'start_date': '2026-01-05',
+            'end_date': '2026-01-06',
+        })
+        payload = response.json()
+
+        self.assertEqual(payload['preset'], 'custom')
+        self.assertEqual(payload['preset_label'], 'Custom')
+
+    # --- Price context ------------------------------------------------------
+
+    def test_price_context_is_included(self):
+        mark_trading_day(self.stock, self.d1)
+        mark_trading_day(self.stock, self.d2)
+
+        response = self.client.get(self.url, {
+            'symbol': 'TEST',
+            'start_date': '2026-01-05',
+            'end_date': '2026-01-06',
+        })
+        payload = response.json()
+        context = payload['price_context']
+
+        self.assertEqual(context['as_of'], '2026-01-06')
+        self.assertEqual(context['close'], 505.0)
+        self.assertEqual(context['previous_close'], 500.0)
+        self.assertEqual(context['change'], 5.0)
+        self.assertEqual(context['change_pct'], 1.0)
+        self.assertEqual(context['range']['trading_days'], 2)
+        self.assertEqual(len(context['series']), 2)
+        # Floorsheet and price data both end on the same day in this fixture.
+        self.assertFalse(context['stale'])
+
+    def test_summary_has_top_n_net_and_turnover(self):
+        response = self.client.get(self.url, {'symbol': 'TEST'})
+        summary = response.json()['summary']
+
+        self.assertIn('top_n_net', summary)
+        self.assertIn('turnover_amount', summary)
+        self.assertIn('gross_qty', summary)
+
+
+@override_settings(CACHES={
+    'default': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+    }
+})
+class StockSymbolsViewTests(TestCase):
+    """The autocomplete index is one cheap, cached request."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.user = get_user_model().objects.create_user(
+            username='symbols_user', password='pass1234', role='user'
+        )
+        self.client.force_authenticate(user=self.user)
+        self.stock = make_stock()
+        self.url = reverse('stock-symbols')
+
+    def test_returns_all_symbols_and_suggestions(self):
+        add_trade(self.stock, date(2026, 1, 6), 1, buyer=1, seller=2, quantity=100)
+        # Suggestions are ranked from the daily price table.
+        mark_trading_day(self.stock, date(2026, 1, 6))
+
+        response = self.client.get(self.url)
+        payload = response.json()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(payload['count'], 1)
+        self.assertEqual(payload['symbols'][0]['symbol'], 'TEST')
+        self.assertEqual(payload['symbols'][0]['security_name'], 'TEST Test Co.')
+        self.assertIn('TEST', payload['suggested'])
+
+    def test_requires_authentication(self):
+        anonymous = APIClient()
+        response = anonymous.get(self.url)
+
+        self.assertEqual(response.status_code, 401)
 
 
 class NepseCalendarTests(SimpleTestCase):
