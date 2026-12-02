@@ -482,6 +482,20 @@ class FloorsheetData(models.Model):
             models.Index(fields=['seller_broker']),
             models.Index(fields=['stock', 'buyer_broker']),
             models.Index(fields=['stock', 'seller_broker']),
+            # Paginated floorsheet browser: filter by stock/date and order by
+            # date + transaction number without a sort step.
+            models.Index(
+                fields=['stock', '-transaction_date', '-transaction_no'],
+                name='fs_stock_date_txn_idx',
+            ),
+            models.Index(
+                fields=['stock', 'buyer_broker', '-transaction_date', '-transaction_no'],
+                name='fs_stock_buyer_date_idx',
+            ),
+            models.Index(
+                fields=['stock', 'seller_broker', '-transaction_date', '-transaction_no'],
+                name='fs_stock_seller_date_idx',
+            ),
         ]
 
     def __str__(self):
