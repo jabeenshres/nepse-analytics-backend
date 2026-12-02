@@ -734,6 +734,22 @@ class StockSymbolsViewTests(TestCase):
         self.assertEqual(payload['symbols'][0]['security_name'], 'TEST Test Co.')
         self.assertIn('TEST', payload['suggested'])
 
+    def test_suggested_falls_back_to_floorsheet_without_price_data(self):
+        add_trade(self.stock, date(2026, 1, 6), 1, buyer=1, seller=2, quantity=100)
+
+        response = self.client.get(self.url)
+        payload = response.json()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('TEST', payload['suggested'])
+
+    def test_suggested_falls_back_to_symbol_index_without_any_data(self):
+        response = self.client.get(self.url)
+        payload = response.json()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('TEST', payload['suggested'])
+
     def test_requires_authentication(self):
         anonymous = APIClient()
         response = anonymous.get(self.url)

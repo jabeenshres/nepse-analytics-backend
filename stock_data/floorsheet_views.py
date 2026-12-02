@@ -846,8 +846,57 @@ class StockSymbolsView(APIView):
     """
 
     required_features = ('broker_holdings',)
-    CACHE_KEY = 'stock-symbols-v1'
+    CACHE_KEY = 'stock-symbols-v2'
     CACHE_SECONDS = 3600
+
+    @staticmethod
+    def _suggested_symbols(symbols):
+        """Pick six symbols for the empty picker, with graceful fallbacks.
+
+        Price data is cheapest, then the floorsheet, then the symbol index
+        itself. Falling all the way back to the index means the picker is never
+        empty just because a scrape failed.
+        """
+        latest_price = StockData.objects.aggregate(latest=Max('date'))['latest']
+        if latest_price is not None:
+            rows = [
+                row['stock__symbol']
+                for row in (
+                    StockData.objects
+                    .filter(date=latest_price, stock__stock_type='stock')
+                    .values('stock__symbol')
+                    .annotate(qty=Sum('total_traded_quantity'))
+                    .order_by('-qty')[:6]
+                )
+            ]
+            if rows:
+                return rows
+
+        latest_trade = FloorsheetData.objects.aggregate(
+            latest=Max('transaction_date')
+        )['latest']
+        if latest_trade is not None:
+            rows = [
+                row['stock__symbol']
+                for row in (
+                    FloorsheetData.objects
+                    .filter(
+                        transaction_date=latest_trade,
+                        stock__stock_type='stock',
+                    )
+                    .values('stock__symbol')
+                    .annotate(qty=Sum('quantity'))
+                    .order_by('-qty')[:6]
+                )
+            ]
+            if rows:
+                return rows
+
+        return [
+            item['symbol']
+            for item in symbols
+            if item['stock_type'] == 'stock'
+        ][:6]
 
     def get(self, request):
         cached = cache.get(self.CACHE_KEY)
@@ -860,23 +909,7 @@ class StockSymbolsView(APIView):
             )
         )
 
-        # Suggestions come from the daily price table: it is two orders of
-        # magnitude smaller than the floorsheet and therefore cheap enough to
-        # compute inside a page render.
-        latest_price = StockData.objects.aggregate(latest=Max('date'))['latest']
-
-        suggested = []
-        if latest_price is not None:
-            suggested = [
-                row['stock__symbol']
-                for row in (
-                    StockData.objects
-                    .filter(date=latest_price, stock__stock_type='stock')
-                    .values('stock__symbol')
-                    .annotate(qty=Sum('total_traded_quantity'))
-                    .order_by('-qty')[:6]
-                )
-            ]
+        suggested = self._suggested_symbols(symbols)
 
         payload = {
             'count': len(symbols),
