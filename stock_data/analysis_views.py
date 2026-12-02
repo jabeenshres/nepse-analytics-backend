@@ -13,7 +13,8 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from django.shortcuts import get_object_or_404
-from django.db.models import Max, Avg, F, Q
+from django.db.models import Max, Avg, F, Q, Window
+from django.db.models.functions import RowNumber
 
 from .models import Stock, StockData, Portfolio, PortfolioHolding, Trade, BacktestResult
 from .technical_indicators import (
@@ -255,12 +256,18 @@ class StockScreenerView(APIView):
             stocks_qs = stocks_qs.filter(stock_type=stock_type)
         stocks = list(stocks_qs)
 
-        # Load recent rows for every candidate in ONE query. The old code ran a
-        # separate 60-row query per stock (306 round trips per request).
-        # 180 calendar days is ~120 trading days, enough to slice the last 60.
-        lookback = latest_date - timedelta(days=180)
+        # Load the last 60 rows per stock in ONE query. A calendar window is not
+        # safe: scraped history has gaps, so 180 days can yield fewer than 50
+        # rows and make SMA_50 NaN (which silently emptied momentum/trend
+        # results). A window function selects exactly 60 rows per stock.
         rows = (StockData.objects
-                .filter(stock__in=stocks, date__gte=lookback, date__lte=latest_date)
+                .filter(stock__in=stocks, date__lte=latest_date)
+                .annotate(rn=Window(
+                    expression=RowNumber(),
+                    partition_by=[F('stock_id')],
+                    order_by=F('date').desc(),
+                ))
+                .filter(rn__lte=60)
                 .values(
                     'stock_id', 'date', 'open_price', 'high_price',
                     'low_price', 'close_price', 'total_traded_quantity'
