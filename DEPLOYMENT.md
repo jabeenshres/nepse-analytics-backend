@@ -172,6 +172,31 @@ sudo -u nepse /srv/nepse/venv/bin/python manage.py createsuperuser
 sudo -u nepse /srv/nepse/venv/bin/python manage.py check --deploy
 ```
 
+Create the media directory that Nginx serves at `/media/`:
+
+```bash
+sudo install -d -o nepse -g nepse -m 755 /srv/nepse/stock_BE/media
+```
+
+Admin and media URLs after deployment:
+
+- `https://api.nepse.raijintech.com/admin/`
+- `https://nepse.raijintech.com/admin/` (proxied to Django)
+- `https://api.nepse.raijintech.com/media/...`
+- `https://nepse.raijintech.com/media/...`
+
+The admin path is controlled by `DJANGO_ADMIN_URL` in `.env`. If it is not
+`admin/`, use that path instead. To get `/admin/`, set:
+
+```
+DJANGO_ADMIN_URL=admin/
+```
+
+and restart `nepse-api`.
+
+If the admin page loads but its CSS/JS are missing, run `collectstatic` again;
+WhiteNoise serves `/static/` through Gunicorn.
+
 Smoke-test Gunicorn before wiring systemd:
 
 ```bash
