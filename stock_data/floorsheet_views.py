@@ -7,6 +7,7 @@ Provides endpoints to:
 - Analyze floorsheet patterns (broker activity, self-trades, etc.)
 """
 import logging
+import math
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -409,29 +410,51 @@ class NepalstockFloorsheetScrapeView(APIView):
 
 class FloorsheetDataView(APIView):
     """
-    Retrieve floorsheet data from database.
-    
-    GET /api/stock_data/floorsheet/data/?symbol=MBJC&days=7
-    
+    Paginated floorsheet transactions for one stock.
+
+    GET /api/stock-data/floorsheet/data/?symbol=CITY&preset=today&page=1&page_size=100
+
     Query Parameters:
         - symbol: Stock symbol (required)
-        - days: Number of days to fetch (default: 7)
-        - start_date: Start date (YYYY-MM-DD)
-        - end_date: End date (YYYY-MM-DD)
-        - buyer: Filter by buyer broker number
-        - seller: Filter by seller broker number
-        - limit: Max records (default: 1000)
+        - preset: today (default) | yesterday | this_week | last_week |
+          this_month | last_month | latest_30 | custom. Presets are
+          data-relative to the stock's newest floorsheet date.
+        - start_date / end_date: explicit range (implies preset=custom)
+        - page: 1-based page number
+        - page_size: 1-500 (default 100)
+        - buyer / seller: optional broker filters
+
+    The summary always describes the whole filtered range, not just the page.
     """
-    
+
+    DATE_FORMAT = '%Y-%m-%d'
+    DEFAULT_PAGE_SIZE = 100
+    MAX_PAGE_SIZE = 500
+
+    def _parse_date(self, value):
+        if not value:
+            return None
+        try:
+            return datetime.strptime(value, self.DATE_FORMAT).date()
+        except ValueError:
+            raise ValueError(f"Invalid date '{value}'. Use YYYY-MM-DD.")
+
+    @staticmethod
+    def _int_param(value, default):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
     def get(self, request):
         symbol = request.query_params.get('symbol')
-        
+
         if not symbol:
             return Response(
                 {'error': 'symbol query parameter is required'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
+
         try:
             stock = Stock.objects.get(symbol=symbol.upper())
         except Stock.DoesNotExist:
@@ -439,88 +462,140 @@ class FloorsheetDataView(APIView):
                 {'error': f"Stock with symbol '{symbol}' not found"},
                 status=status.HTTP_404_NOT_FOUND
             )
-        
-        # Build query filters
-        queryset = FloorsheetData.objects.filter(stock=stock)
-        
-        # Date filters
-        start_date = request.query_params.get('start_date')
-        end_date = request.query_params.get('end_date')
-        days = request.query_params.get('days', 7)
-        
-        if start_date:
-            try:
-                start = datetime.strptime(start_date, '%Y-%m-%d').date()
-                queryset = queryset.filter(transaction_date__gte=start)
-            except ValueError:
-                return Response(
-                    {'error': 'Invalid start_date format. Use YYYY-MM-DD'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-        elif not end_date:
-            # Default to last N days
-            try:
-                days_int = int(days)
-                start = datetime.now().date() - timedelta(days=days_int)
-                queryset = queryset.filter(transaction_date__gte=start)
-            except ValueError:
-                pass
-        
-        if end_date:
-            try:
-                end = datetime.strptime(end_date, '%Y-%m-%d').date()
-                queryset = queryset.filter(transaction_date__lte=end)
-            except ValueError:
-                return Response(
-                    {'error': 'Invalid end_date format. Use YYYY-MM-DD'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-        
-        # Broker filters
+
+        latest = (
+            FloorsheetData.objects.filter(stock=stock)
+            .aggregate(latest=Max('transaction_date'))['latest']
+        )
+        if latest is None:
+            return Response({
+                'symbol': stock.symbol,
+                'security_name': stock.security_name,
+                'stock_type': stock.stock_type,
+                'message': 'No floorsheet data found for this stock',
+                'date_range': None,
+                'count': 0,
+                'page': 1,
+                'page_size': self.DEFAULT_PAGE_SIZE,
+                'total_pages': 0,
+                'has_next': False,
+                'has_previous': False,
+                'summary': None,
+                'transactions': [],
+            })
+
+        try:
+            explicit_start = self._parse_date(request.query_params.get('start_date'))
+            explicit_end = self._parse_date(request.query_params.get('end_date'))
+        except ValueError as exc:
+            return Response(
+                {'error': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        preset = request.query_params.get('preset') or (
+            'custom' if (explicit_start or explicit_end) else 'today'
+        )
+
+        try:
+            start_date, end_date, preset, preset_label = resolve_date_range(
+                stock=stock,
+                latest_date=latest,
+                preset=preset,
+                start_date=explicit_start,
+                end_date=explicit_end,
+            )
+        except ValueError as exc:
+            return Response(
+                {'error': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        queryset = FloorsheetData.objects.filter(
+            stock=stock,
+            transaction_date__gte=start_date,
+            transaction_date__lte=end_date,
+        )
+
         buyer = request.query_params.get('buyer')
         seller = request.query_params.get('seller')
-        
         if buyer:
             try:
                 queryset = queryset.filter(buyer_broker=int(buyer))
             except ValueError:
                 pass
-        
         if seller:
             try:
                 queryset = queryset.filter(seller_broker=int(seller))
             except ValueError:
                 pass
-        
-        # Limit results
-        limit = int(request.query_params.get('limit', 1000))
-        queryset = queryset.order_by('-transaction_date', '-transaction_no')[:limit]
-        
-        # Build response
-        transactions = list(queryset.values(
-            'transaction_date',
-            'transaction_no',
-            'buyer_broker',
-            'seller_broker',
-            'quantity',
-            'rate',
-            'amount',
-            'scraped_at'
-        ))
-        
-        # Calculate summary stats
+
+        page_size = self._int_param(
+            request.query_params.get('page_size'), self.DEFAULT_PAGE_SIZE
+        )
+        page_size = max(1, min(page_size, self.MAX_PAGE_SIZE))
+
+        page = max(1, self._int_param(request.query_params.get('page'), 1))
+
         summary = queryset.aggregate(
+            transaction_count=Count('id'),
             total_quantity=Sum('quantity'),
             total_amount=Sum('amount'),
             avg_rate=Avg('rate'),
-            transaction_count=Count('id')
+            unique_buyers=Count('buyer_broker', distinct=True),
+            unique_sellers=Count('seller_broker', distinct=True),
         )
-        
+        count = summary.get('transaction_count') or 0
+
+        total_pages = math.ceil(count / page_size) if count else 0
+        if total_pages and page > total_pages:
+            page = total_pages
+
+        offset = (page - 1) * page_size
+        rows = list(
+            queryset
+            .order_by('-transaction_date', '-transaction_no')
+            .values(
+                'transaction_date',
+                'transaction_no',
+                'buyer_broker',
+                'seller_broker',
+                'quantity',
+                'rate',
+                'amount',
+            )[offset:offset + page_size]
+        )
+
+        for row in rows:
+            row['transaction_date'] = row['transaction_date'].isoformat()
+            row['rate'] = float(row['rate'])
+            row['amount'] = float(row['amount'])
+
+        for key in ('total_amount', 'avg_rate'):
+            if summary.get(key) is not None:
+                summary[key] = float(summary[key])
+        summary['total_quantity'] = summary['total_quantity'] or 0
+        summary['unique_buyers'] = summary['unique_buyers'] or 0
+        summary['unique_sellers'] = summary['unique_sellers'] or 0
+
         return Response({
-            'symbol': symbol.upper(),
-            'count': len(transactions),
+            'symbol': stock.symbol,
+            'security_name': stock.security_name,
+            'stock_type': stock.stock_type,
+            'preset': preset,
+            'preset_label': preset_label,
+            'date_range': {
+                'start': start_date.isoformat(),
+                'end': end_date.isoformat(),
+            },
+            'count': count,
+            'page': page,
+            'page_size': page_size,
+            'total_pages': total_pages,
+            'has_next': page < total_pages,
+            'has_previous': page > 1,
             'summary': summary,
-            'transactions': transactions
+            'transactions': rows,
         })
 
 

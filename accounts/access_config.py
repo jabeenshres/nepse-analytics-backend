@@ -19,6 +19,7 @@ FEATURES = {
     'indices': {'label': 'NEPSE Indices', 'path': '/Indices'},
     'screener': {'label': 'Screener', 'path': '/Screener'},
     'broker_holdings': {'label': 'Broker Holdings', 'path': '/BrokerHoldings'},
+    'floorsheet': {'label': 'Floorsheet', 'path': '/Floorsheet'},
     'download': {'label': 'Download Data', 'path': '/Download'},
     'users': {'label': 'Users', 'path': '/Users'},
     'about': {'label': 'About', 'path': '/About'},
@@ -34,6 +35,7 @@ ROLE_ACCESS = {
         'indices',
         'screener',
         'broker_holdings',
+        'floorsheet',
         'download',
         'about',
     ],
@@ -44,6 +46,7 @@ ROLE_ACCESS = {
         'indices',
         'screener',
         'broker_holdings',
+        'floorsheet',
         'about',
     ],
 }
@@ -69,7 +72,7 @@ VIEW_FEATURES = {
     'StockRecommendationsView': 'top_stocks',
 
     # Floorsheet read endpoints
-    'FloorsheetDataView': 'broker_holdings',
+    'FloorsheetDataView': 'floorsheet',
     'FloorsheetAnalysisView': 'broker_holdings',
     'BrokerActivityView': 'broker_holdings',
     'BrokerHoldingsView': 'broker_holdings',

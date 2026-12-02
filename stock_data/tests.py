@@ -791,6 +791,124 @@ class StockSymbolsViewTests(TestCase):
         self.assertEqual(response.status_code, 401)
 
 
+class FloorsheetDataViewTests(TestCase):
+    """Paginated per-stock floorsheet browsing contract."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.user = get_user_model().objects.create_user(
+            username='floorsheet_user', password='pass1234', role='user'
+        )
+        self.client.force_authenticate(user=self.user)
+        self.stock = make_stock()
+        self.url = reverse('floorsheet-data')
+        self.d1 = date(2026, 1, 5)
+        self.d2 = date(2026, 1, 6)
+
+        add_trade(self.stock, self.d1, 1, buyer=1, seller=2, quantity=100)
+        add_trade(self.stock, self.d2, 2, buyer=3, seller=1, quantity=50)
+
+    def test_symbol_is_required(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('symbol', response.json()['error'])
+
+    def test_unknown_symbol_returns_404(self):
+        response = self.client.get(self.url, {'symbol': 'NOPE'})
+        self.assertEqual(response.status_code, 404)
+
+    def test_default_preset_is_the_latest_session(self):
+        payload = self.client.get(self.url, {'symbol': 'TEST'}).json()
+
+        self.assertEqual(payload['preset'], 'today')
+        self.assertEqual(payload['date_range']['start'], '2026-01-06')
+        self.assertEqual(payload['date_range']['end'], '2026-01-06')
+        self.assertEqual(payload['count'], 1)
+        self.assertEqual(payload['transactions'][0]['transaction_no'], 2)
+
+    def test_yesterday_uses_the_previous_session(self):
+        payload = self.client.get(
+            self.url, {'symbol': 'TEST', 'preset': 'yesterday'}
+        ).json()
+
+        self.assertEqual(payload['date_range']['start'], '2026-01-05')
+        self.assertEqual(payload['date_range']['end'], '2026-01-05')
+        self.assertEqual(payload['count'], 1)
+
+    def test_page_size_is_capped_at_500(self):
+        for txn in range(10, 15):
+            add_trade(self.stock, self.d2, txn, buyer=1, seller=2, quantity=10)
+
+        payload = self.client.get(self.url, {
+            'symbol': 'TEST', 'page_size': '9999',
+        }).json()
+
+        self.assertEqual(payload['page_size'], 500)
+        self.assertEqual(payload['count'], 6)
+
+    def test_pagination_and_summary_cover_the_whole_range(self):
+        for txn in range(10, 15):
+            add_trade(self.stock, self.d2, txn, buyer=1, seller=2, quantity=10)
+
+        payload = self.client.get(self.url, {
+            'symbol': 'TEST',
+            'preset': 'today',
+            'page': '2',
+            'page_size': '2',
+        }).json()
+
+        self.assertEqual(payload['count'], 6)
+        self.assertEqual(payload['total_pages'], 3)
+        self.assertEqual(payload['page'], 2)
+        self.assertEqual(len(payload['transactions']), 2)
+        self.assertTrue(payload['has_previous'])
+        self.assertTrue(payload['has_next'])
+
+        # Summary is over all 6 rows, not just the page.
+        self.assertEqual(payload['summary']['transaction_count'], 6)
+        self.assertEqual(payload['summary']['total_quantity'], 100)
+
+    def test_rows_are_ordered_by_date_then_transaction_desc(self):
+        payload = self.client.get(self.url, {
+            'symbol': 'TEST',
+            'preset': 'latest_30',
+        }).json()
+
+        numbers = [row['transaction_no'] for row in payload['transactions']]
+        self.assertEqual(numbers, [2, 1])
+
+    def test_buyer_and_seller_filters(self):
+        payload = self.client.get(self.url, {
+            'symbol': 'TEST',
+            'preset': 'latest_30',
+            'buyer': '1',
+        }).json()
+
+        self.assertEqual(payload['count'], 1)
+        self.assertEqual(payload['transactions'][0]['buyer_broker'], 1)
+
+        payload = self.client.get(self.url, {
+            'symbol': 'TEST',
+            'preset': 'latest_30',
+            'seller': '1',
+        }).json()
+
+        self.assertEqual(payload['count'], 1)
+        self.assertEqual(payload['transactions'][0]['seller_broker'], 1)
+
+    def test_custom_preset_requires_both_dates(self):
+        response = self.client.get(self.url, {
+            'symbol': 'TEST', 'preset': 'custom',
+        })
+        self.assertEqual(response.status_code, 400)
+
+    def test_invalid_preset_returns_400(self):
+        response = self.client.get(self.url, {
+            'symbol': 'TEST', 'preset': 'fortnight',
+        })
+        self.assertEqual(response.status_code, 400)
+
+
 class NepseCalendarTests(SimpleTestCase):
     """
     The Nepal trading week changed on 2026-04-06: Sun-Thu (closed Fri/Sat) became
