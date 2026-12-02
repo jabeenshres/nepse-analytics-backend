@@ -52,6 +52,201 @@ HHI_MODERATELY_CONCENTRATED = 1500
 
 SORT_OPTIONS = ('net', 'bought', 'sold', 'broker')
 
+# Data-relative date presets. "Today" means the latest session with floorsheet
+# rows, not the calendar day, so a preset never renders an empty page because the
+# scrape is a day behind.
+PRESETS = (
+    'latest_30',
+    'today',
+    'yesterday',
+    'this_week',
+    'last_week',
+    'this_month',
+    'last_month',
+    'custom',
+)
+
+PRESET_LABELS = {
+    'latest_30': 'Latest 30 days',
+    'today': 'Today',
+    'yesterday': 'Yesterday',
+    'this_week': 'This week',
+    'last_week': 'Last week',
+    'this_month': 'This month',
+    'last_month': 'Last month',
+    'custom': 'Custom',
+}
+
+
+def resolve_date_range(
+    stock,
+    latest_date,
+    preset='latest_30',
+    start_date=None,
+    end_date=None,
+    default_days=30,
+):
+    """Resolve a preset to an inclusive (start, end) pair.
+
+    All presets except ``custom`` are anchored to ``latest_date`` - the newest
+    floorsheet date for this stock - so "Today" means the latest available
+    session. Explicit ``start_date``/``end_date`` always win and imply custom.
+
+    Returns ``(start_date, end_date, preset, label)``.
+    Raises ``ValueError`` for an unknown preset or an incomplete custom range.
+    """
+    if start_date or end_date:
+        preset = 'custom'
+
+    if preset not in PRESETS:
+        raise ValueError(
+            f"Invalid preset. Use one of: {', '.join(PRESETS)}"
+        )
+
+    if preset == 'custom':
+        if not start_date or not end_date:
+            raise ValueError(
+                'preset=custom requires both start_date and end_date'
+            )
+        if start_date > end_date:
+            raise ValueError('start_date must be on or before end_date')
+        return start_date, end_date, preset, PRESET_LABELS[preset]
+
+    if latest_date is None:
+        raise ValueError('No floorsheet data is available for this stock')
+
+    end = latest_date
+
+    if preset == 'latest_30':
+        start = end - timedelta(days=default_days)
+    elif preset == 'today':
+        start = end
+    elif preset == 'yesterday':
+        previous = (
+            FloorsheetData.objects.filter(
+                stock=stock, transaction_date__lt=latest_date
+            ).aggregate(latest=Max('transaction_date'))['latest']
+        )
+        if previous is None:
+            start = end
+        else:
+            start = end = previous
+    elif preset == 'this_week':
+        start = end - timedelta(days=end.weekday())
+    elif preset == 'last_week':
+        this_monday = end - timedelta(days=end.weekday())
+        end = this_monday - timedelta(days=1)
+        start = end - timedelta(days=6)
+    elif preset == 'this_month':
+        start = end.replace(day=1)
+    elif preset == 'last_month':
+        first_this_month = end.replace(day=1)
+        end = first_this_month - timedelta(days=1)
+        start = end.replace(day=1)
+    else:  # pragma: no cover - guarded by the PRESETS check above
+        start = end - timedelta(days=default_days)
+
+    return start, end, preset, PRESET_LABELS[preset]
+
+
+def _as_float(value):
+    return float(value) if value is not None else None
+
+
+def compute_price_context(stock, start_date, end_date, floorsheet_latest=None):
+    """Return OHLC / price context for the selected range.
+
+    ``StockData`` is the exchange's daily price table; it can lag the floorsheet,
+    so ``stale`` tells the UI when the two sources do not end on the same day.
+
+    Returns ``None`` when the stock has no price rows at or before ``end_date``.
+    """
+    as_of = (
+        StockData.objects.filter(stock=stock, date__lte=end_date)
+        .order_by('-date')
+        .first()
+    )
+    if as_of is None:
+        return None
+
+    previous = (
+        StockData.objects.filter(stock=stock, date__lt=as_of.date)
+        .order_by('-date')
+        .first()
+    )
+
+    rows = list(
+        StockData.objects.filter(
+            stock=stock, date__gte=start_date, date__lte=end_date
+        )
+        .order_by('date')
+        .values(
+            'date', 'open_price', 'high_price', 'low_price', 'close_price',
+            'total_traded_quantity', 'total_traded_value',
+        )
+    )
+
+    close = float(as_of.close_price)
+    prev_close = None
+    if as_of.previous_day_close_price is not None:
+        prev_close = float(as_of.previous_day_close_price)
+    if not prev_close and previous is not None:
+        prev_close = float(previous.close_price)
+
+    change = close - prev_close if prev_close else None
+    change_pct = (change / prev_close * 100) if prev_close else None
+
+    range_block = None
+    if rows:
+        closes = [float(r['close_price']) for r in rows]
+        highs = [float(r['high_price']) for r in rows]
+        lows = [float(r['low_price']) for r in rows]
+        volumes = [r['total_traded_quantity'] or 0 for r in rows]
+        values = [float(r['total_traded_value'] or 0) for r in rows]
+        first_close = closes[0]
+        last_close = closes[-1]
+        range_block = {
+            'first_close': first_close,
+            'last_close': last_close,
+            'return_pct': (
+                round((last_close - first_close) / first_close * 100, 2)
+                if first_close else None
+            ),
+            'high': max(highs),
+            'low': min(lows),
+            'avg_volume': round(sum(volumes) / len(volumes), 0),
+            'total_volume': sum(volumes),
+            'total_value': round(sum(values), 2),
+            'trading_days': len(rows),
+        }
+
+    return {
+        'as_of': as_of.date.isoformat(),
+        'stale': bool(
+            floorsheet_latest and as_of.date < floorsheet_latest
+        ),
+        'previous_close': prev_close,
+        'close': close,
+        'change': round(change, 2) if change is not None else None,
+        'change_pct': round(change_pct, 2) if change_pct is not None else None,
+        'open': _as_float(as_of.open_price),
+        'high': _as_float(as_of.high_price),
+        'low': _as_float(as_of.low_price),
+        'ltp': _as_float(as_of.last_updated_price),
+        'volume': as_of.total_traded_quantity,
+        'turnover': _as_float(as_of.total_traded_value),
+        'trades': as_of.total_trades,
+        'avg_price': _as_float(as_of.average_traded_price),
+        'market_cap': _as_float(as_of.market_capitalization),
+        'week52_high': _as_float(stock.fifty_two_weeks_high),
+        'week52_low': _as_float(stock.fifty_two_weeks_low),
+        'range': range_block,
+        'series': [
+            {'date': row['date'].isoformat(), 'close': float(row['close_price'])}
+            for row in rows
+        ],
+    }
+
 # Brokers in the source data should be 1-100; anything outside is surfaced as a
 # note rather than silently dropped.
 EXPECTED_BROKER_MIN = 1
@@ -411,6 +606,14 @@ def compute_broker_holdings(
     top_accumulator = max(records, key=lambda r: r['net_qty']) if records else None
     top_distributor = min(records, key=lambda r: r['net_qty']) if records else None
 
+    # The market net is always zero (each trade has a buyer and a seller), so the
+    # UI needs a signal that is actually informative: the combined direction of
+    # the ten most active brokers.
+    top_by_abs_net = sorted(
+        records, key=lambda r: abs(r['net_qty']), reverse=True
+    )[:10]
+    top_n_net = sum(r['net_qty'] for r in top_by_abs_net)
+
     # --- Sort + limit -------------------------------------------------------
     if sort_by == 'bought':
         records.sort(key=lambda r: r['bought_qty'], reverse=True)
@@ -425,6 +628,7 @@ def compute_broker_holdings(
 
     raw_stats = in_range.aggregate(
         total_qty=Sum('quantity'),
+        total_amount=Sum('amount'),
         self_qty=Sum('quantity', filter=Q(buyer_broker=F('seller_broker'))),
         total_trades=Count('id'),
         unique_buyers=Count('buyer_broker', distinct=True),
@@ -507,6 +711,10 @@ def compute_broker_holdings(
             'unique_buyers': raw_stats['unique_buyers'] or 0,
             'unique_sellers': raw_stats['unique_sellers'] or 0,
             'total_trades': raw_stats['total_trades'] or 0,
+            'turnover_amount': round(raw_stats['total_amount'] or 0, 2),
+            'gross_qty': raw_total_qty,
+            'top_n_net': top_n_net,
+            'top_n_count': len(top_by_abs_net),
             'self_trade_qty_pct': self_trade_pct,
             'self_trades_excluded': exclude_self_trades,
             'top_accumulator': (

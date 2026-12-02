@@ -9,6 +9,7 @@ Provides endpoints to:
 from datetime import datetime, timedelta
 from decimal import Decimal
 
+from django.core.cache import cache
 from django.db.models import Sum, Count, Avg, Max, F, Q
 
 from rest_framework import status
@@ -16,14 +17,18 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny
 
-from .models import Stock, FloorsheetData
+from .models import Stock, FloorsheetData, StockData
 from .floorsheet_scraper import (
     MerolaganiFloorsheetScraper,
     parse_floorsheet_html,
     save_floorsheet_to_db
 )
 from .nepalstock_floorsheet_scraper import NepalstockFloorsheetScraper
-from .broker_holdings import compute_broker_holdings
+from .broker_holdings import (
+    compute_broker_holdings,
+    compute_price_context,
+    resolve_date_range,
+)
 
 
 class FloorsheetUploadView(APIView):
@@ -829,6 +834,59 @@ class BrokerActivityView(APIView):
         })
 
 
+class StockSymbolsView(APIView):
+    """
+    Lightweight symbol index for the Broker Holdings picker.
+
+    GET /api/stock-data/symbols/
+
+    Returns every stock once so the frontend can filter locally while the user
+    types - no request per keystroke. Cached for an hour; the daily scrape clears
+    the cache.
+    """
+
+    required_features = ('broker_holdings',)
+    CACHE_KEY = 'stock-symbols-v1'
+    CACHE_SECONDS = 3600
+
+    def get(self, request):
+        cached = cache.get(self.CACHE_KEY)
+        if cached is not None:
+            return Response(cached)
+
+        symbols = list(
+            Stock.objects.order_by('symbol').values(
+                'id', 'symbol', 'security_name', 'stock_type'
+            )
+        )
+
+        # Suggestions come from the daily price table: it is two orders of
+        # magnitude smaller than the floorsheet and therefore cheap enough to
+        # compute inside a page render.
+        latest_price = StockData.objects.aggregate(latest=Max('date'))['latest']
+
+        suggested = []
+        if latest_price is not None:
+            suggested = [
+                row['stock__symbol']
+                for row in (
+                    StockData.objects
+                    .filter(date=latest_price, stock__stock_type='stock')
+                    .values('stock__symbol')
+                    .annotate(qty=Sum('total_traded_quantity'))
+                    .order_by('-qty')[:6]
+                )
+            ]
+
+        payload = {
+            'count': len(symbols),
+            'suggested': suggested,
+            'symbols': symbols,
+        }
+        cache.set(self.CACHE_KEY, payload, self.CACHE_SECONDS)
+        return Response(payload)
+
+
 class BrokerHoldingsView(APIView):
     """
     Per-broker bought / sold / net holdings for one stock over a date range.
@@ -837,8 +895,12 @@ class BrokerHoldingsView(APIView):
 
     Query Parameters:
         - symbol: Stock symbol (required)
-        - start_date: Range start, YYYY-MM-DD (default: 30 days before latest data)
-        - end_date: Range end, YYYY-MM-DD (default: latest date with floorsheet data)
+        - preset: latest_30 (default) | today | yesterday | this_week | last_week
+          | this_month | last_month | custom. Presets are data-relative: they end
+          on the stock's newest floorsheet date, so they never render an empty
+          page just because the scrape is a day behind.
+        - start_date: Range start, YYYY-MM-DD (implies preset=custom)
+        - end_date: Range end, YYYY-MM-DD (implies preset=custom)
         - lookback_days: Cap how far back the carry-forward baseline reaches.
           0 (default) uses all available history before start_date.
         - exclude_self_trades: Exclude trades where buyer == seller (default: true)
@@ -889,31 +951,44 @@ class BrokerHoldingsView(APIView):
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
-        start_date = self._parse_date(request.query_params.get('start_date'), 'start_date')
-        end_date = self._parse_date(request.query_params.get('end_date'), 'end_date')
+        explicit_start = self._parse_date(
+            request.query_params.get('start_date'), 'start_date'
+        )
+        explicit_end = self._parse_date(
+            request.query_params.get('end_date'), 'end_date'
+        )
 
-        # Default to the stock's own latest available data rather than today.
-        # Floorsheet data lags well behind the current date, so defaulting to
-        # "today" would render an empty page for most symbols.
-        if end_date is None:
-            end_date = (
-                FloorsheetData.objects.filter(stock=stock)
-                .aggregate(latest=Max('transaction_date'))['latest']
+        # Every preset is relative to this stock's newest floorsheet date, so
+        # "Today" means the latest available session rather than an empty day.
+        latest_floorsheet = (
+            FloorsheetData.objects.filter(stock=stock)
+            .aggregate(latest=Max('transaction_date'))['latest']
+        )
+        if latest_floorsheet is None:
+            return Response({
+                'symbol': stock.symbol,
+                'security_name': stock.security_name,
+                'message': 'No floorsheet data found for this stock',
+                'brokers': [],
+            })
+
+        preset = request.query_params.get('preset') or (
+            'custom' if (explicit_start or explicit_end) else 'latest_30'
+        )
+
+        try:
+            start_date, end_date, preset, preset_label = resolve_date_range(
+                stock=stock,
+                latest_date=latest_floorsheet,
+                preset=preset,
+                start_date=explicit_start,
+                end_date=explicit_end,
+                default_days=self.DEFAULT_RANGE_DAYS,
             )
-            if end_date is None:
-                return Response({
-                    'symbol': stock.symbol,
-                    'security_name': stock.security_name,
-                    'message': 'No floorsheet data found for this stock',
-                    'brokers': [],
-                })
-        if start_date is None:
-            start_date = end_date - timedelta(days=self.DEFAULT_RANGE_DAYS)
-
-        if start_date > end_date:
+        except ValueError as exc:
             return Response(
-                {'error': 'start_date must be on or before end_date'},
-                status=status.HTTP_400_BAD_REQUEST
+                {'error': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         try:
@@ -942,6 +1017,16 @@ class BrokerHoldingsView(APIView):
             min_net_qty=min_net_qty,
             sort_by=request.query_params.get('sort_by', 'net'),
             limit=max(1, min(limit, 500)),
+        )
+
+        # Preset metadata + recent OHLC for the selected range.
+        result['preset'] = preset
+        result['preset_label'] = preset_label
+        result['price_context'] = compute_price_context(
+            stock,
+            start_date,
+            end_date,
+            floorsheet_latest=latest_floorsheet,
         )
 
         # JSON-safe dates
