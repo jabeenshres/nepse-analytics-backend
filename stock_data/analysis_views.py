@@ -246,7 +246,12 @@ class StockScreenerView(APIView):
             f"screener:{latest_date}:{screener_type}:{stock_type}:"
             f"{min_price}:{max_price}:{limit}"
         )
-        cached = cache.get(cache_key)
+        try:
+            cached = cache.get(cache_key)
+        except Exception as exc:  # noqa: BLE001 - cache is best effort
+            logger.warning('Screener cache read failed: %s', exc)
+            cached = None
+
         if cached is not None:
             return Response(cached)
 
@@ -332,7 +337,11 @@ class StockScreenerView(APIView):
             'date': str(latest_date),
             'results': results[:limit]
         }
-        cache.set(cache_key, payload, timeout=300)
+        try:
+            cache.set(cache_key, payload, timeout=300)
+        except Exception as exc:  # noqa: BLE001 - cache is best effort
+            logger.warning('Screener cache write failed: %s', exc)
+
         return Response(payload)
     
     @staticmethod

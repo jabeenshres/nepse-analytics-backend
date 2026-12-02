@@ -6,6 +6,7 @@ Provides endpoints to:
 - Retrieve stored floorsheet data
 - Analyze floorsheet patterns (broker activity, self-trades, etc.)
 """
+import logging
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -29,6 +30,8 @@ from .broker_holdings import (
     compute_price_context,
     resolve_date_range,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class FloorsheetUploadView(APIView):
@@ -899,7 +902,14 @@ class StockSymbolsView(APIView):
         ][:6]
 
     def get(self, request):
-        cached = cache.get(self.CACHE_KEY)
+        # The symbol index is the critical part. Cache and suggestion failures
+        # must degrade gracefully instead of returning a 500 to the picker.
+        try:
+            cached = cache.get(self.CACHE_KEY)
+        except Exception as exc:  # noqa: BLE001 - cache is best effort
+            logger.warning('Symbol cache read failed: %s', exc)
+            cached = None
+
         if cached is not None:
             return Response(cached)
 
@@ -909,14 +919,27 @@ class StockSymbolsView(APIView):
             )
         )
 
-        suggested = self._suggested_symbols(symbols)
+        try:
+            suggested = self._suggested_symbols(symbols)
+        except Exception as exc:  # noqa: BLE001 - suggestions are optional
+            logger.warning('Symbol suggestions failed: %s', exc)
+            suggested = [
+                item['symbol']
+                for item in symbols
+                if item['stock_type'] == 'stock'
+            ][:6]
 
         payload = {
             'count': len(symbols),
             'suggested': suggested,
             'symbols': symbols,
         }
-        cache.set(self.CACHE_KEY, payload, self.CACHE_SECONDS)
+
+        try:
+            cache.set(self.CACHE_KEY, payload, self.CACHE_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - cache is best effort
+            logger.warning('Symbol cache write failed: %s', exc)
+
         return Response(payload)
 
 
