@@ -3,6 +3,21 @@
 All changes are deterministic SQL/ORM aggregation and rule-based logic. No ML,
 predictions, LSTM or Random Forest were added.
 
+## Broker Holdings self-trade visibility
+
+- Broker Holdings now always computes and returns per-broker self-trade
+  aggregates even when `exclude_self_trades=true`:
+  - `self_trade_qty`
+  - `self_trade_amount`
+  - `self_trade_count`
+  - `self_trade_pct`
+- Self-only brokers are included in the response with zero bought/sold/net but
+  their self-trade quantities visible.
+- Summary includes `self_trade_qty`, `self_trade_amount` and `self_trade_count`.
+- New sort option: `sort_by=self`.
+- The `exclude_self_trades` toggle still controls whether self-trades are
+  counted inside bought/sold/net; the Self columns are always populated.
+
 ## Phase 1 — bug fixes
 
 - Stock detail route now resolves either a numeric stock ID or a symbol.

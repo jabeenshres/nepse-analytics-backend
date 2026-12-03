@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 HHI_HIGHLY_CONCENTRATED = 2500
 HHI_MODERATELY_CONCENTRATED = 1500
 
-SORT_OPTIONS = ('net', 'bought', 'sold', 'broker')
+SORT_OPTIONS = ('net', 'bought', 'sold', 'broker', 'self')
 
 # Data-relative date presets. "Today" means the latest session with floorsheet
 # rows, not the calendar day, so a preset never renders an empty page because the
@@ -481,6 +481,20 @@ def compute_broker_holdings(
     buyers = _side_aggregates(filtered, 'buyer_broker')
     sellers = _side_aggregates(filtered, 'seller_broker')
 
+    # Self-trades are kept as a separate, always-visible metric. When
+    # ``exclude_self_trades`` is true they are removed from bought/sold/net but
+    # still reported per broker so the raw floorsheet behaviour is visible.
+    self_stats = {
+        row['buyer_broker']: row
+        for row in in_range.filter(buyer_broker=F('seller_broker'))
+        .values('buyer_broker')
+        .annotate(
+            qty=Sum('quantity'),
+            amount=Sum('amount'),
+            trades=Count('id'),
+        )
+    }
+
     # Per-broker daily series, built from two grouped queries.
     daily_buy = _side_daily(filtered, 'buyer_broker')
     daily_sell = _side_daily(filtered, 'seller_broker')
@@ -524,22 +538,28 @@ def compute_broker_holdings(
     )
 
     # --- Merge sides per broker --------------------------------------------
-    broker_ids = set(buyers) | set(sellers) | set(baseline)
+    broker_ids = (
+        set(buyers) | set(sellers) | set(baseline) | set(self_stats)
+    )
 
     records = []
     for broker in broker_ids:
         buy = buyers.get(broker, {})
         sell = sellers.get(broker, {})
+        self_row = self_stats.get(broker, {})
 
         bought_qty = buy.get('qty') or 0
         sold_qty = sell.get('qty') or 0
         bought_amount = buy.get('amount') or Decimal('0')
         sold_amount = sell.get('amount') or Decimal('0')
+        self_qty = self_row.get('qty') or 0
+        self_amount = self_row.get('amount') or Decimal('0')
 
         net_qty = bought_qty - sold_qty
         net_amount = bought_amount - sold_amount
 
-        if abs(net_qty) < min_net_qty:
+        # Keep self-only brokers in the table even when net filtering is on.
+        if abs(net_qty) < min_net_qty and self_qty == 0:
             continue
 
         # Only derive a carry-forward position when prior history exists. With no
@@ -567,6 +587,12 @@ def compute_broker_holdings(
             'sold_amount': float(sold_amount),
             'sell_count': sell.get('trades') or 0,
             'avg_sell_rate': round(float(sell['avg_rate']), 2) if sell.get('avg_rate') else None,
+            'self_trade_qty': self_qty,
+            'self_trade_amount': float(self_amount),
+            'self_trade_count': self_row.get('trades') or 0,
+            'self_trade_pct': round(
+                self_qty / (bought_qty + sold_qty + self_qty) * 100, 2
+            ) if (bought_qty + sold_qty + self_qty) else 0.0,
             'net_qty': net_qty,
             'net_amount': float(net_amount),
             'position': _position_label(net_qty),
@@ -620,6 +646,8 @@ def compute_broker_holdings(
         records.sort(key=lambda r: r['sold_qty'], reverse=True)
     elif sort_by == 'broker':
         records.sort(key=lambda r: r['broker'])
+    elif sort_by == 'self':
+        records.sort(key=lambda r: r['self_trade_qty'], reverse=True)
     else:
         records.sort(key=lambda r: abs(r['net_qty']), reverse=True)
     brokers_matched = len(records)
@@ -629,6 +657,8 @@ def compute_broker_holdings(
         total_qty=Sum('quantity'),
         total_amount=Sum('amount'),
         self_qty=Sum('quantity', filter=Q(buyer_broker=F('seller_broker'))),
+        self_amount=Sum('amount', filter=Q(buyer_broker=F('seller_broker'))),
+        self_count=Count('id', filter=Q(buyer_broker=F('seller_broker'))),
         total_trades=Count('id'),
         unique_buyers=Count('buyer_broker', distinct=True),
         unique_sellers=Count('seller_broker', distinct=True),
@@ -679,6 +709,13 @@ def compute_broker_holdings(
         'NEPSE floorsheet shows broker agency flow, not beneficial ownership - '
         'brokers trade on behalf of clients.'
     )
+    if self_stats:
+        notes.append(
+            'Self-trade columns count rows where buyer_broker == seller_broker. '
+            'When "Exclude self-trades" is on they are kept out of bought/sold/net '
+            'but still shown in the Self columns; when it is off they are already '
+            'included in bought/sold.'
+        )
 
     return {
         'symbol': stock.symbol,
@@ -715,6 +752,9 @@ def compute_broker_holdings(
             'top_n_net': top_n_net,
             'top_n_count': len(top_by_abs_net),
             'self_trade_qty_pct': self_trade_pct,
+            'self_trade_qty': raw_stats['self_qty'] or 0,
+            'self_trade_amount': round(raw_stats['self_amount'] or 0, 2),
+            'self_trade_count': raw_stats['self_count'] or 0,
             'self_trades_excluded': exclude_self_trades,
             'top_accumulator': (
                 {'broker': top_accumulator['broker'], 'net_qty': top_accumulator['net_qty']}
