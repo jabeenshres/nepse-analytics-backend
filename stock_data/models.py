@@ -29,6 +29,13 @@ class Stock(models.Model):
         db_index=True,
         help_text="Type of security: stock, mutual_fund, debenture, etc."
     )
+    sector = models.CharField(
+        max_length=100,
+        blank=True,
+        default='',
+        db_index=True,
+        help_text="Optional sector label, loaded from a symbol -> sector CSV.",
+    )
     fifty_two_weeks_high = models.DecimalField(
         max_digits=10,
         decimal_places=2,
@@ -637,6 +644,62 @@ class NepseIndex(models.Model):
     def get_all_index_ids(cls):
         """Get all available index IDs."""
         return [id_val for id_val, _ in cls.INDEX_CHOICES]
+
+
+class Broker(models.Model):
+    """Optional broker-number directory used for display names."""
+    number = models.PositiveIntegerField(unique=True, db_index=True)
+    name = models.CharField(max_length=200)
+    city = models.CharField(max_length=100, blank=True, default='')
+
+    class Meta:
+        ordering = ['number']
+        verbose_name = 'Broker'
+        verbose_name_plural = 'Brokers'
+
+    def __str__(self):
+        return f'{self.number} - {self.name}'
+
+
+class Watchlist(models.Model):
+    """A user's saved stock."""
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='watchlist',
+    )
+    stock = models.ForeignKey(
+        Stock, on_delete=models.CASCADE, related_name='watchlist_entries'
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = [['user', 'stock']]
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['user', '-created_at'])]
+
+    def __str__(self):
+        return f'{self.user} / {self.stock.symbol}'
+
+
+class WatchlistAlert(models.Model):
+    """Simple rule-based notification for a watched stock."""
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='watchlist_alerts'
+    )
+    stock = models.ForeignKey(Stock, on_delete=models.CASCADE, related_name='watchlist_alerts')
+    alert_date = models.DateField(db_index=True)
+    alert_type = models.CharField(max_length=30)
+    message = models.CharField(max_length=300)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = [['user', 'stock', 'alert_date', 'alert_type']]
+        ordering = ['-alert_date', '-created_at']
+        indexes = [models.Index(fields=['user', '-alert_date'])]
+
+    def __str__(self):
+        return f'{self.user} / {self.stock.symbol} / {self.alert_type}'
 
 
 class StockAnalyticsCache(models.Model):

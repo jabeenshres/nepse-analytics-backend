@@ -10,12 +10,12 @@ from rest_framework.permissions import AllowAny
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
 from django.core.cache import cache
-from django.db.models import Count, F, Max, Prefetch, Q, Window
+from django.db.models import Count, F, Max, Prefetch, Q, Sum, Window
 from django.db.models.functions import RowNumber
 from django.shortcuts import get_object_or_404
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from .models import StockData, Stock
+from .models import StockData, Stock, FloorsheetData
 from .serializers import StockDataSerializer, StockSerializer, StockListSerializer
 from .utils import NepalStockScraper
 from .structure_data import StockSequenceGenerator
@@ -32,6 +32,7 @@ from .constants import (
     NEPAL_STOCK_BASE_URL,
 )
 from accounts.permissions import IsAdminOrManager
+from .broker_market import broker_name_map
 
 # Stock type constants
 STOCK_TYPE_PARAM = 'stock_type'
@@ -148,6 +149,22 @@ class StockViewSet(viewsets.ModelViewSet):
                 )
 
         return queryset
+
+    def get_object(self):
+        """
+        Resolve the detail route by primary key or stock symbol.
+
+        ``/api/stock-data/123/`` keeps the existing ID lookup, while
+        ``/api/stock-data/NABIL/`` resolves the same stock by symbol. The
+        frontend detail page is reachable from both ID-based rows and
+        symbol-based screener results.
+        """
+        lookup = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field)
+        if lookup is not None and not str(lookup).isdigit():
+            obj = get_object_or_404(Stock, symbol__iexact=str(lookup))
+            self.check_object_permissions(self.request, obj)
+            return obj
+        return super().get_object()
 
     def get_serializer_class(self):
         """Return appropriate serializer based on action."""
@@ -311,12 +328,177 @@ class LoadStockDataView(APIView):
                 scraper.close()
 
 
+class StockCompareView(APIView):
+    """GET /api/stock-data/compare/?symbols=NABIL,ADBL,SCB"""
+
+    def get(self, request):
+        raw = request.query_params.get('symbols', '')
+        symbols = [part.strip().upper() for part in raw.split(',') if part.strip()]
+        if not 2 <= len(symbols) <= 4:
+            return Response(
+                {'error': 'symbols must contain 2 to 4 comma-separated symbols'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        stocks = list(Stock.objects.filter(symbol__in=symbols))
+        missing = sorted(set(symbols) - {stock.symbol for stock in stocks})
+        if missing:
+            return Response(
+                {'error': f'Unknown symbols: {", ".join(missing)}'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        latest_trade = FloorsheetData.objects.aggregate(
+            latest=Max('transaction_date')
+        )['latest']
+        start_date = (
+            latest_trade - timedelta(days=30) if latest_trade else None
+        )
+
+        rows = []
+        for stock in sorted(stocks, key=lambda item: symbols.index(item.symbol)):
+            quote = (
+                StockData.objects.filter(stock=stock).order_by('-date').first()
+            )
+            close = float(quote.close_price) if quote else None
+            prev = float(quote.previous_day_close_price) if quote else None
+            change_pct = (
+                (close - prev) / prev * 100 if close is not None and prev else None
+            )
+
+            net = {}
+            if latest_trade:
+                base = FloorsheetData.objects.filter(
+                    stock=stock,
+                    transaction_date__gte=start_date,
+                    transaction_date__lte=latest_trade,
+                ).exclude(buyer_broker=F('seller_broker'))
+                for row in base.values('buyer_broker').annotate(qty=Sum('quantity')):
+                    net[row['buyer_broker']] = net.get(row['buyer_broker'], 0) + (row['qty'] or 0)
+                for row in base.values('seller_broker').annotate(qty=Sum('quantity')):
+                    net[row['seller_broker']] = net.get(row['seller_broker'], 0) - (row['qty'] or 0)
+
+            top_flow = [
+                {'broker': broker, 'net_qty': qty}
+                for broker, qty in sorted(
+                    net.items(), key=lambda item: abs(item[1]), reverse=True
+                )[:5]
+            ]
+            rows.append({
+                'symbol': stock.symbol,
+                'security_name': stock.security_name,
+                'sector': stock.sector,
+                'stock_type': stock.stock_type,
+                'date': quote.date.isoformat() if quote else None,
+                'close_price': close,
+                'change_percent': round(change_pct, 2) if change_pct is not None else None,
+                'volume': quote.total_traded_quantity if quote else None,
+                'turnover': float(quote.total_traded_value) if quote else None,
+                'fifty_two_weeks_high': float(stock.fifty_two_weeks_high or 0),
+                'fifty_two_weeks_low': float(stock.fifty_two_weeks_low or 0),
+                'top_broker_flow': top_flow,
+            })
+
+        return Response({
+            'symbols': symbols,
+            'date_range': {
+                'start': start_date.isoformat() if start_date else None,
+                'end': latest_trade.isoformat() if latest_trade else None,
+            },
+            'stocks': rows,
+            'broker_names': broker_name_map(),
+        })
+
+
+class MarketBreadthView(APIView):
+    """GET /api/stock-data/market-breadth/?date=YYYY-MM-DD"""
+
+    def get(self, request):
+        date_str = request.query_params.get('date', '').strip()
+        try:
+            if date_str:
+                target = datetime.strptime(date_str, DATE_FORMAT).date()
+            else:
+                target = StockData.objects.aggregate(latest=Max('date'))['latest']
+        except ValueError:
+            return Response(
+                {'error': 'Invalid date format. Use YYYY-MM-DD'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if target is None:
+            return Response(
+                {'error': 'No stock data available'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        queryset = StockData.objects.filter(date=target)
+        stock_type = request.query_params.get('stock_type', DEFAULT_STOCK_TYPE)
+        sector = request.query_params.get('sector', '').strip()
+        if stock_type.lower() != ALL_STOCK_TYPES:
+            queryset = queryset.filter(stock__stock_type=stock_type)
+        if sector:
+            queryset = queryset.filter(stock__sector__iexact=sector)
+
+        totals = queryset.aggregate(
+            total_turnover=Sum('total_traded_value'),
+            total_volume=Sum('total_traded_quantity'),
+            total_trades=Sum('total_trades'),
+            total_stocks=Count('id'),
+        )
+        advancers = queryset.filter(
+            close_price__gt=F('previous_day_close_price')
+        ).count()
+        decliners = queryset.filter(
+            close_price__lt=F('previous_day_close_price')
+        ).count()
+        unchanged = queryset.filter(
+            close_price=F('previous_day_close_price')
+        ).count()
+
+        return Response({
+            'date': str(target),
+            'advancers': advancers,
+            'decliners': decliners,
+            'unchanged': unchanged,
+            'total_stocks': totals['total_stocks'] or 0,
+            'total_turnover': float(totals['total_turnover'] or 0),
+            'total_volume': totals['total_volume'] or 0,
+            'total_trades': totals['total_trades'] or 0,
+        })
+
+
+class StockSectorsView(APIView):
+    """GET /api/stock-data/sectors/ — distinct non-empty sector labels."""
+
+    def get(self, request):
+        cache_key = 'stock-sectors-v2'
+        try:
+            cached = cache.get(cache_key)
+        except Exception:  # noqa: BLE001
+            cached = None
+        if cached is not None:
+            return Response(cached)
+
+        sectors = list(
+            Stock.objects.exclude(sector='')
+            .order_by('sector')
+            .values_list('sector', flat=True)
+            .distinct()
+        )
+        payload = {'count': len(sectors), 'sectors': sectors}
+        try:
+            cache.set(cache_key, payload, 3600)
+        except Exception:  # noqa: BLE001
+            pass
+        return Response(payload)
+
+
 class StructuredDataView(APIView):
     """
     API view for retrieving structured stock data for model training.
-    
+
     Returns stock data in a format suitable for machine learning models.
-    
+
     Note: This endpoint returns all data without pagination as it's designed
     for ML model training which typically needs the full dataset.
     """
@@ -424,6 +606,7 @@ class LatestStockDataViewSet(viewsets.ViewSet):
         is_gainer = request.query_params.get(GAINER_PARAM)
         target_date_str = request.query_params.get(DATE_PARAM)
         stock_type = request.query_params.get(STOCK_TYPE_PARAM, DEFAULT_STOCK_TYPE)
+        sector = request.query_params.get('sector', '').strip()
 
         target_date = self._get_target_date(target_date_str)
         if not target_date:
@@ -439,6 +622,8 @@ class LatestStockDataViewSet(viewsets.ViewSet):
         # Apply stock_type filter (default: only regular stocks)
         if stock_type.lower() != ALL_STOCK_TYPES:
             queryset = queryset.filter(stock__stock_type=stock_type)
+        if sector:
+            queryset = queryset.filter(stock__sector__iexact=sector)
         
         queryset = self._apply_filters(queryset, search_query, is_gainer)
 
@@ -544,6 +729,7 @@ class LatestStockDataViewSet(viewsets.ViewSet):
                     'security_id': stock.security_id,
                     'security_name': stock.security_name,
                     'stock_type': stock.stock_type,
+                    'sector': stock.sector,
                     'fifty_two_weeks_high': stock.fifty_two_weeks_high,
                     'fifty_two_weeks_low': stock.fifty_two_weeks_low,
                     'percentage_change': percentage_change,

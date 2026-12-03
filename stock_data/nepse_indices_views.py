@@ -19,6 +19,7 @@ from .nepse_indices_scraper import (
     save_indices_to_db,
     INDEX_MAPPING
 )
+from .broker_holdings import resolve_date_range
 
 
 class NepseIndicesScrapeView(APIView):
@@ -216,19 +217,33 @@ class NepseIndicesDataView(APIView):
         if cached is not None:
             return Response(cached)
 
-        index_id = request.query_params.get('index_id')
+        index_id_raw = request.query_params.get('index_id')
         index_name = request.query_params.get('index_name')
         date_from = request.query_params.get('date_from')
         date_to = request.query_params.get('date_to')
-        days = request.query_params.get('days')
-        limit = int(request.query_params.get('limit', 100))
-        offset = int(request.query_params.get('offset', 0))
-        
+        days_raw = request.query_params.get('days')
+
+        try:
+            index_id = int(index_id_raw) if index_id_raw else None
+            days = int(days_raw) if days_raw else None
+            limit = int(request.query_params.get('limit', 100))
+            offset = int(request.query_params.get('offset', 0))
+        except (TypeError, ValueError):
+            return Response(
+                {'error': 'index_id, days, limit and offset must be integers'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        limit = max(1, min(limit, 1000))
+        offset = max(0, offset)
+        if days is not None:
+            days = max(1, min(days, 3650))
+
         queryset = NepseIndex.objects.all()
         
         # Filter by index_id
-        if index_id:
-            queryset = queryset.filter(index_id=int(index_id))
+        if index_id is not None:
+            queryset = queryset.filter(index_id=index_id)
         
         # Filter by index_name
         if index_name:
@@ -255,10 +270,14 @@ class NepseIndicesDataView(APIView):
                     status=status.HTTP_400_BAD_REQUEST
                 )
         
-        # Days filter (if no date range specified)
-        if days and not (date_from or date_to):
-            days_ago = datetime.now().date() - timedelta(days=int(days))
-            queryset = queryset.filter(date__gte=days_ago)
+        # Days filter (if no date range specified). Anchor it to this query's
+        # newest stored index date rather than the calendar day.
+        if days is not None and not (date_from or date_to):
+            latest_for_days = queryset.aggregate(latest=Max('date'))['latest']
+            if latest_for_days is not None:
+                queryset = queryset.filter(
+                    date__gte=latest_for_days - timedelta(days=days)
+                )
         
         # Order by date descending
         queryset = queryset.order_by('-date', 'index_id')
@@ -316,17 +335,23 @@ class NepseIndicesAnalysisView(APIView):
 
     def get(self, request):
         index_id = request.query_params.get('index_id')
-        days = int(request.query_params.get('days', 30))
-        period = request.query_params.get('period', 'daily')
-        
         if not index_id:
             return Response(
                 {'error': 'index_id is required'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
-        index_id = int(index_id)
-        
+
+        try:
+            index_id = int(index_id)
+            days = int(request.query_params.get('days', 30))
+        except (TypeError, ValueError):
+            return Response(
+                {'error': 'index_id and days must be integers'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        days = max(1, min(days, 3650))
+        period = request.query_params.get('period', 'daily')
+
         if index_id not in INDEX_MAPPING:
             return Response(
                 {
@@ -335,12 +360,36 @@ class NepseIndicesAnalysisView(APIView):
                 },
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
-        # Get data for the period
-        date_from = datetime.now().date() - timedelta(days=days)
+
+        # Anchor the window to the index's newest stored row, never the calendar.
+        latest_date = (
+            NepseIndex.objects.filter(index_id=index_id)
+            .aggregate(latest=Max('date'))['latest']
+        )
+        if latest_date is None:
+            return Response({
+                'index_id': index_id,
+                'index_name': INDEX_MAPPING.get(index_id),
+                'message': 'No data available for this period'
+            })
+
+        try:
+            date_from, date_to, _, _ = resolve_date_range(
+                stock=None,
+                latest_date=latest_date,
+                preset='latest_30',
+                default_days=days,
+            )
+        except ValueError as exc:
+            return Response(
+                {'error': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
         queryset = NepseIndex.objects.filter(
             index_id=index_id,
-            date__gte=date_from
+            date__gte=date_from,
+            date__lte=date_to,
         ).order_by('-date')
         
         if not queryset.exists():
@@ -459,8 +508,7 @@ class NepseIndicesCompareView(APIView):
 
     def get(self, request):
         index_ids_str = request.query_params.get('index_ids')
-        days = int(request.query_params.get('days', 30))
-        
+
         if not index_ids_str:
             return Response(
                 {
@@ -469,15 +517,17 @@ class NepseIndicesCompareView(APIView):
                 },
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
+
         try:
             index_ids = [int(x.strip()) for x in index_ids_str.split(',')]
-        except ValueError:
+            days = int(request.query_params.get('days', 30))
+        except (TypeError, ValueError):
             return Response(
-                {'error': 'Invalid index_ids format. Use comma-separated integers'},
+                {'error': 'Invalid index_ids or days. Use comma-separated integers'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
+        days = max(1, min(days, 3650))
+
         # Validate index IDs
         invalid_ids = [id_val for id_val in index_ids if id_val not in INDEX_MAPPING]
         if invalid_ids:
@@ -488,13 +538,42 @@ class NepseIndicesCompareView(APIView):
                 },
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
-        date_from = datetime.now().date() - timedelta(days=days)
-        
+
+        # Anchor to the newest stored row among the requested indices.
+        latest_date = (
+            NepseIndex.objects.filter(index_id__in=index_ids)
+            .aggregate(latest=Max('date'))['latest']
+        )
+        if latest_date is None:
+            return Response({
+                'comparison_period_days': days,
+                'date_from': None,
+                'indices_count': 0,
+                'comparison': [],
+                'message': 'No data available for the requested indices',
+            })
+
+        try:
+            date_from, date_to, _, _ = resolve_date_range(
+                stock=None,
+                latest_date=latest_date,
+                preset='latest_30',
+                default_days=days,
+            )
+        except ValueError as exc:
+            return Response(
+                {'error': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
         # One query for every requested index instead of ~6 queries per index.
         rows = list(
             NepseIndex.objects
-            .filter(index_id__in=index_ids, date__gte=date_from)
+            .filter(
+                index_id__in=index_ids,
+                date__gte=date_from,
+                date__lte=date_to,
+            )
             .order_by('index_id', '-date')
             .values(
                 'index_id', 'date', 'close', 'percentage_change',

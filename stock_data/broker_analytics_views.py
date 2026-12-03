@@ -17,6 +17,7 @@ from .broker_analytics import (
     compute_leaderboard,
 )
 from .broker_holdings import resolve_date_range
+from .broker_market import broker_name_map
 from .models import FloorsheetData
 
 logger = logging.getLogger(__name__)
@@ -99,7 +100,14 @@ class BrokerAnalyticsLeaderboardView(BrokerAnalyticsBaseView):
             limit = 100
         limit = max(1, min(limit, 100))
 
-        cache_key = f'broker-leaderboard:{start_date}:{end_date}:{sort_by}:{limit}'
+        exclude_self_trades = request.query_params.get(
+            'exclude_self_trades', 'true'
+        ).lower() not in ('false', '0', 'no')
+
+        cache_key = (
+            f'broker-leaderboard:{start_date}:{end_date}:{sort_by}:{limit}:'
+            f'{exclude_self_trades}'
+        )
         try:
             cached = cache.get(cache_key)
         except Exception as exc:  # noqa: BLE001 - cache is best effort
@@ -114,6 +122,7 @@ class BrokerAnalyticsLeaderboardView(BrokerAnalyticsBaseView):
             end_date=end_date,
             sort_by=sort_by,
             limit=limit,
+            exclude_self_trades=exclude_self_trades,
         )
 
         payload = {
@@ -125,6 +134,8 @@ class BrokerAnalyticsLeaderboardView(BrokerAnalyticsBaseView):
             },
             'count': len(brokers),
             'sort': sort_by,
+            'exclude_self_trades': exclude_self_trades,
+            'broker_names': broker_name_map(),
             'brokers': brokers,
         }
 
@@ -195,8 +206,13 @@ class BrokerAnalyticsDetailView(BrokerAnalyticsBaseView):
             limit = 10
         limit = max(1, min(limit, 50))
 
+        exclude_self_trades = request.query_params.get(
+            'exclude_self_trades', 'true'
+        ).lower() not in ('false', '0', 'no')
+
         cache_key = (
-            f'broker-detail:{broker_num}:{start_date}:{end_date}:{metric}:{limit}'
+            f'broker-detail:{broker_num}:{start_date}:{end_date}:{metric}:'
+            f'{limit}:{exclude_self_trades}'
         )
         try:
             cached = cache.get(cache_key)
@@ -213,6 +229,7 @@ class BrokerAnalyticsDetailView(BrokerAnalyticsBaseView):
             end_date=end_date,
             limit=limit,
             metric=metric,
+            exclude_self_trades=exclude_self_trades,
         )
 
         payload = {
@@ -224,6 +241,8 @@ class BrokerAnalyticsDetailView(BrokerAnalyticsBaseView):
                 'end': end_date.isoformat(),
             },
             'metric': metric,
+            'exclude_self_trades': exclude_self_trades,
+            'broker_names': broker_name_map(),
             **result,
         }
 

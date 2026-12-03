@@ -31,6 +31,7 @@ from .broker_holdings import (
     compute_price_context,
     resolve_date_range,
 )
+from .broker_market import broker_name_map
 
 logger = logging.getLogger(__name__)
 
@@ -529,14 +530,22 @@ class FloorsheetDataView(APIView):
         seller = request.query_params.get('seller')
         if buyer:
             try:
-                queryset = queryset.filter(buyer_broker=int(buyer))
-            except ValueError:
-                pass
+                buyer_num = int(buyer)
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'buyer must be an integer'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            queryset = queryset.filter(buyer_broker=buyer_num)
         if seller:
             try:
-                queryset = queryset.filter(seller_broker=int(seller))
-            except ValueError:
-                pass
+                seller_num = int(seller)
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'seller must be an integer'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            queryset = queryset.filter(seller_broker=seller_num)
 
         page_size = self._int_param(
             request.query_params.get('page_size'), self.DEFAULT_PAGE_SIZE
@@ -627,14 +636,21 @@ class FloorsheetAnalysisView(APIView):
     
     def get(self, request):
         symbol = request.query_params.get('symbol')
-        days = int(request.query_params.get('days', 30))
-        
         if not symbol:
             return Response(
                 {'error': 'symbol query parameter is required'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
+
+        try:
+            days = int(request.query_params.get('days', 30))
+        except (TypeError, ValueError):
+            return Response(
+                {'error': 'days must be an integer'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        days = max(1, min(days, 3650))
+
         try:
             stock = Stock.objects.get(symbol=symbol.upper())
         except Stock.DoesNotExist:
@@ -642,16 +658,84 @@ class FloorsheetAnalysisView(APIView):
                 {'error': f"Stock with symbol '{symbol}' not found"},
                 status=status.HTTP_404_NOT_FOUND
             )
-        
-        # Get date range
-        end_date = datetime.now().date()
-        start_date = end_date - timedelta(days=days)
-        
+
+        # Anchor the window to the stock's newest floorsheet date, never to the
+        # calendar day: the scrape can lag by a day (or much longer historically).
+        latest_date = (
+            FloorsheetData.objects.filter(stock=stock)
+            .aggregate(latest=Max('transaction_date'))['latest']
+        )
+        if latest_date is None:
+            return Response({
+                'symbol': stock.symbol,
+                'message': 'No floorsheet data found for this stock',
+                'date_range': None,
+            })
+
+        raw_start = request.query_params.get('start_date')
+        raw_end = request.query_params.get('end_date')
+        explicit_start = None
+        explicit_end = None
+        for raw, field in ((raw_start, 'start_date'), (raw_end, 'end_date')):
+            if not raw:
+                continue
+            try:
+                parsed = datetime.strptime(raw, '%Y-%m-%d').date()
+            except ValueError:
+                return Response(
+                    {'error': f'Invalid {field} format. Use YYYY-MM-DD'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if field == 'start_date':
+                explicit_start = parsed
+            else:
+                explicit_end = parsed
+
+        preset = request.query_params.get('preset') or (
+            'custom' if (explicit_start or explicit_end) else 'latest_30'
+        )
+
+        try:
+            start_date, end_date, preset, preset_label = resolve_date_range(
+                stock=stock,
+                latest_date=latest_date,
+                preset=preset,
+                start_date=explicit_start,
+                end_date=explicit_end,
+                default_days=days,
+            )
+        except ValueError as exc:
+            return Response(
+                {'error': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         queryset = FloorsheetData.objects.filter(
             stock=stock,
             transaction_date__gte=start_date,
             transaction_date__lte=end_date
         )
+
+        buyer = request.query_params.get('buyer')
+        seller = request.query_params.get('seller')
+        if buyer:
+            try:
+                buyer_num = int(buyer)
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'buyer must be an integer'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            queryset = queryset.filter(buyer_broker=buyer_num)
+        if seller:
+            try:
+                seller_num = int(seller)
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'seller must be an integer'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            queryset = queryset.filter(seller_broker=seller_num)
         
         if not queryset.exists():
             return Response({
@@ -734,6 +818,8 @@ class FloorsheetAnalysisView(APIView):
         
         return Response({
             'symbol': symbol.upper(),
+            'preset': preset,
+            'preset_label': preset_label,
             'date_range': {
                 'start': start_date.isoformat(),
                 'end': end_date.isoformat()
@@ -793,34 +879,75 @@ class BrokerActivityView(APIView):
         
         try:
             broker_num = int(broker)
-        except ValueError:
+        except (TypeError, ValueError):
             return Response(
                 {'error': 'broker must be a number'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
-        days = int(request.query_params.get('days', 30))
+
+        try:
+            days = int(request.query_params.get('days', 30))
+        except (TypeError, ValueError):
+            return Response(
+                {'error': 'days must be an integer'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        days = max(1, min(days, 3650))
+
         role = request.query_params.get('role', 'both')
+        if role not in ('buyer', 'seller', 'both'):
+            return Response(
+                {'error': "role must be one of: buyer, seller, both"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
         symbol = request.query_params.get('symbol')
-        
-        end_date = datetime.now().date()
-        start_date = end_date - timedelta(days=days)
-        
-        # Build base query
-        base_filter = {
-            'transaction_date__gte': start_date,
-            'transaction_date__lte': end_date
-        }
-        
+        stock = None
         if symbol:
             try:
                 stock = Stock.objects.get(symbol=symbol.upper())
-                base_filter['stock'] = stock
             except Stock.DoesNotExist:
                 return Response(
                     {'error': f"Stock with symbol '{symbol}' not found"},
                     status=status.HTTP_404_NOT_FOUND
                 )
+
+        # Anchor to the newest transaction date in the same scope (stock or
+        # market) instead of the calendar day.
+        latest_scope = (
+            FloorsheetData.objects.filter(stock=stock)
+            if stock is not None
+            else FloorsheetData.objects.all()
+        )
+        latest_date = latest_scope.aggregate(latest=Max('transaction_date'))['latest']
+        if latest_date is None:
+            return Response({
+                'broker': broker_num,
+                'message': 'No floorsheet data found for the specified period',
+                'date_range': None,
+                'positions': [],
+            })
+
+        try:
+            start_date, end_date, _, _ = resolve_date_range(
+                stock=stock,
+                latest_date=latest_date,
+                preset='latest_30',
+                default_days=days,
+            )
+        except ValueError as exc:
+            return Response(
+                {'error': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Build base query
+        base_filter = {
+            'transaction_date__gte': start_date,
+            'transaction_date__lte': end_date
+        }
+        if stock is not None:
+            base_filter['stock'] = stock
         
         # Filter by role
         if role == 'buyer':
@@ -927,7 +1054,7 @@ class BrokerActivityView(APIView):
 
 class StockSymbolsView(APIView):
     """
-    Lightweight symbol index for the Broker Holdings picker.
+    Lightweight symbol index for the Floorsheet, Broker Holdings and Portfolio pickers.
 
     GET /api/stock-data/symbols/
 
@@ -936,7 +1063,7 @@ class StockSymbolsView(APIView):
     the cache.
     """
 
-    required_features = ('broker_holdings',)
+    required_features = ('floorsheet', 'broker_holdings', 'sharelist', 'portfolio')
     CACHE_KEY = 'stock-symbols-v2'
     CACHE_SECONDS = 3600
 
@@ -1166,12 +1293,25 @@ class BrokerHoldingsView(APIView):
         # Preset metadata + recent OHLC for the selected range.
         result['preset'] = preset
         result['preset_label'] = preset_label
+        result['broker_names'] = broker_name_map()
         result['price_context'] = compute_price_context(
             stock,
             start_date,
             end_date,
             floorsheet_latest=latest_floorsheet,
         )
+
+        # Cost-basis vs latest close. The estimate is only as good as the
+        # floorsheet history available for the stock.
+        current_close = (result.get('price_context') or {}).get('close')
+        for record in result['brokers']:
+            avg_buy = record.get('avg_buy_rate')
+            record['ltp'] = current_close
+            record['unrealized_pct'] = (
+                round((current_close - avg_buy) / avg_buy * 100, 2)
+                if current_close and avg_buy
+                else None
+            )
 
         # JSON-safe dates
         result['date_range']['start'] = start_date.isoformat()

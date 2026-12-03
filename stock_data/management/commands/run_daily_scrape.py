@@ -163,6 +163,14 @@ class Command(BaseCommand):
             if options['warm_analytics']:
                 self._warm_analytics(target)
 
+            from stock_data.watchlist_alerts import evaluate_watchlist_alerts
+            try:
+                alert_count = evaluate_watchlist_alerts(target)
+                if alert_count:
+                    self.stdout.write(f'Watchlist alerts created: {alert_count}')
+            except Exception as exc:  # noqa: BLE001 - best effort
+                self.stderr.write(f'Watchlist alerts skipped: {exc}')
+
             self._ping(options['healthcheck_url'])
         finally:
             self._unlock(lock)

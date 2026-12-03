@@ -193,14 +193,21 @@ class UnusualActivityDetectorView(APIView):
             volume_threshold = float(request.query_params.get('volume_threshold', 1.5))
             price_threshold = float(request.query_params.get('price_threshold', 4.0))
             min_volume = int(request.query_params.get('min_volume', 10000))
-            
-            days_lookback = min(max(days_lookback, 7), 90)
-            
         except (ValueError, TypeError):
-            days_lookback = 30
-            volume_threshold = 1.5
-            price_threshold = 4.0
-            min_volume = 10000
+            return Response(
+                {
+                    'error': (
+                        'days_lookback, volume_threshold, price_threshold and '
+                        'min_volume must be numeric'
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        days_lookback = min(max(days_lookback, 7), 90)
+        volume_threshold = min(max(volume_threshold, 0.1), 100.0)
+        price_threshold = min(max(price_threshold, 0.0), 100.0)
+        min_volume = max(min_volume, 0)
         
         # Get stock_type filter (default: regular stocks only)
         stock_type = request.query_params.get('stock_type', 'stock')
@@ -1310,26 +1317,32 @@ class VolumeSpikeDetectorView(APIView):
         # Parse parameters
         try:
             days = int(request.query_params.get('days', 10))
-            days = min(max(days, 1), 30)
             threshold = float(request.query_params.get('threshold', 2.5))
             baseline_days = int(request.query_params.get('baseline_days', 20))
-            baseline_days = min(max(baseline_days, 10), 60)
             min_spikes = int(request.query_params.get('min_spikes', 1))
             include_mf = request.query_params.get('include_mf', 'false').lower() == 'true'
             include_debentures = request.query_params.get('include_debentures', 'false').lower() == 'true'
             limit = int(request.query_params.get('limit', 50))
-            limit = min(max(limit, 1), 200)
         except (ValueError, TypeError):
-            days = 10
-            threshold = 2.5
-            baseline_days = 20
-            min_spikes = 1
-            include_mf = False
-            include_debentures = False
-            limit = 50
+            return Response(
+                {
+                    'error': (
+                        'days, threshold, baseline_days, min_spikes and limit '
+                        'must be numeric'
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        days = min(max(days, 1), 30)
+        threshold = min(max(threshold, 0.1), 100.0)
+        baseline_days = min(max(baseline_days, 10), 60)
+        min_spikes = max(min_spikes, 1)
+        limit = min(max(limit, 1), 200)
         
         symbol_param = request.query_params.get('symbol', '').strip()
         is_specific_symbol = bool(symbol_param)
+        stock_type = request.query_params.get('stock_type', 'stock')
         
         latest_date = StockData.objects.aggregate(latest=Max('date'))['latest']
         if not latest_date:
@@ -1346,6 +1359,8 @@ class VolumeSpikeDetectorView(APIView):
                 )
         else:
             stocks = Stock.objects.all()
+            if stock_type.lower() != 'all':
+                stocks = stocks.filter(stock_type=stock_type)
         
         results = []
         excluded_count = {'mutual_funds': 0, 'debentures': 0}
@@ -1397,6 +1412,7 @@ class VolumeSpikeDetectorView(APIView):
                 'min_spikes': min_spikes,
                 'include_mutual_funds': include_mf,
                 'include_debentures': include_debentures,
+                'stock_type': stock_type,
                 'limit': limit
             },
             'summary': {

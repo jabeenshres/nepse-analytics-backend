@@ -16,7 +16,7 @@ from django.shortcuts import get_object_or_404
 from django.db.models import Max, Avg, F, Q, Window
 from django.db.models.functions import RowNumber
 
-from .models import Stock, StockData, Portfolio, PortfolioHolding, Trade, BacktestResult
+from .models import Stock, StockData, Portfolio, PortfolioHolding, Trade, BacktestResult, Watchlist, WatchlistAlert
 from .technical_indicators import (
     calculate_all_indicators,
     calculate_rsi,
@@ -28,6 +28,8 @@ from .serializers import (
     PortfolioHoldingSerializer,
     TradeSerializer,
     BacktestResultSerializer,
+    WatchlistSerializer,
+    WatchlistAlertSerializer,
 )
 
 logger = logging.getLogger(__name__)
@@ -229,9 +231,16 @@ class StockScreenerView(APIView):
             max_price = float(request.query_params.get('max_price', float('inf')))
         except (ValueError, TypeError):
             max_price = float('inf')
-        
-        # Get stock_type filter (default: regular stocks only)
+
+        try:
+            proximity = float(request.query_params.get('threshold', 5))
+        except (ValueError, TypeError):
+            proximity = 5
+        proximity = max(0.1, min(proximity, 50))
+
+        # Get stock_type / sector filters
         stock_type = request.query_params.get('stock_type', 'stock')
+        sector = request.query_params.get('sector', '').strip()
         
         # Get latest date
         latest_date = StockData.objects.aggregate(latest=Max('date'))['latest']
@@ -243,8 +252,8 @@ class StockScreenerView(APIView):
 
         # Screener results depend only on these parameters + the data date.
         cache_key = (
-            f"screener:{latest_date}:{screener_type}:{stock_type}:"
-            f"{min_price}:{max_price}:{limit}"
+            f"screener:{latest_date}:{screener_type}:{stock_type}:{sector}:"
+            f"{min_price}:{max_price}:{limit}:{proximity}"
         )
         try:
             cached = cache.get(cache_key)
@@ -259,6 +268,8 @@ class StockScreenerView(APIView):
         stocks_qs = Stock.objects.all()
         if stock_type.lower() != 'all':
             stocks_qs = stocks_qs.filter(stock_type=stock_type)
+        if sector:
+            stocks_qs = stocks_qs.filter(sector__iexact=sector)
         stocks = list(stocks_qs)
 
         # Load the last 60 rows per stock in ONE query. A calendar window is not
@@ -326,6 +337,14 @@ class StockScreenerView(APIView):
             elif screener_type == 'trend_following':
                 if self._check_trend_following(latest):
                     results.append(self._build_result(stock, latest, 'trend_following'))
+
+            elif screener_type == 'near_52w_high':
+                if self._check_52w_high(stock, latest, proximity):
+                    results.append(self._build_result(stock, latest, 'near_52w_high'))
+
+            elif screener_type == 'near_52w_low':
+                if self._check_52w_low(stock, latest, proximity):
+                    results.append(self._build_result(stock, latest, 'near_52w_low'))
         
         # Sort results by relevance score
         results.sort(key=lambda x: x.get('score', 0), reverse=True)
@@ -335,6 +354,7 @@ class StockScreenerView(APIView):
             'count': len(results[:limit]),
             'total_matched': len(results),
             'date': str(latest_date),
+            'proximity_percent': proximity,
             'results': results[:limit]
         }
         try:
@@ -405,6 +425,20 @@ class StockScreenerView(APIView):
             return False
         
         return latest['close_price'] > latest['SMA_20'] > latest['SMA_50']
+
+    def _check_52w_high(self, stock, latest, proximity) -> bool:
+        high = float(stock.fifty_two_weeks_high or 0)
+        if high <= 0:
+            return False
+        distance = (high - float(latest['close_price'])) / high * 100
+        return 0 <= distance <= proximity
+
+    def _check_52w_low(self, stock, latest, proximity) -> bool:
+        low = float(stock.fifty_two_weeks_low or 0)
+        if low <= 0:
+            return False
+        distance = (float(latest['close_price']) - low) / low * 100
+        return 0 <= distance <= proximity
     
     def _build_result(self, stock, latest, screener_type: str) -> dict:
         """Build result dictionary for a matched stock."""
@@ -422,10 +456,17 @@ class StockScreenerView(APIView):
         elif screener_type == 'trend_following':
             if pd.notna(latest.get('SMA_20')):
                 score = ((float(latest['close_price']) - float(latest['SMA_20'])) / float(latest['SMA_20'])) * 100
-        
+        elif screener_type == 'near_52w_high':
+            high = float(stock.fifty_two_weeks_high or 0)
+            score = 100 - ((high - float(latest['close_price'])) / high * 100) if high else 0
+        elif screener_type == 'near_52w_low':
+            low = float(stock.fifty_two_weeks_low or 0)
+            score = 100 - ((float(latest['close_price']) - low) / low * 100) if low else 0
+
         return {
             'symbol': stock.symbol,
             'security_name': stock.security_name,
+            'sector': stock.sector,
             'close_price': float(latest['close_price']),
             'change_percent': float(latest['Daily_Return'] * 100) if pd.notna(latest.get('Daily_Return')) else None,
             'volume': int(latest['total_traded_quantity']),
@@ -433,6 +474,8 @@ class StockScreenerView(APIView):
             'rsi': float(latest['RSI']) if pd.notna(latest.get('RSI')) else None,
             'sma_20': float(latest['SMA_20']) if pd.notna(latest.get('SMA_20')) else None,
             'sma_50': float(latest['SMA_50']) if pd.notna(latest.get('SMA_50')) else None,
+            'fifty_two_weeks_high': float(stock.fifty_two_weeks_high or 0),
+            'fifty_two_weeks_low': float(stock.fifty_two_weeks_low or 0),
             'score': round(score, 2)
         }
 
@@ -847,13 +890,31 @@ class PortfolioPerformanceView(APIView):
                 status=status.HTTP_403_FORBIDDEN
             )
         
-        holdings = portfolio.holdings.select_related('stock').all()
+        holdings = list(portfolio.holdings.select_related('stock').all())
         trades = portfolio.trades.select_related('stock').all()
         
-        # Calculate metrics
-        total_invested = sum(h.average_buy_price * h.quantity for h in holdings)
-        current_value = sum(h.market_value for h in holdings)
-        total_profit_loss = current_value - float(total_invested)
+        # Use the stored current_price when present, otherwise fall back to the
+        # stock's newest close so a freshly added holding still has a live value.
+        def holding_price(holding):
+            if holding.current_price:
+                return float(holding.current_price)
+            latest = (
+                StockData.objects.filter(stock=holding.stock)
+                .order_by('-date')
+                .only('close_price')
+                .first()
+            )
+            if latest is not None:
+                return float(latest.close_price)
+            return float(holding.average_buy_price)
+
+        total_invested = sum(
+            float(h.average_buy_price) * h.quantity for h in holdings
+        )
+        current_value = sum(
+            holding_price(h) * h.quantity for h in holdings
+        )
+        total_profit_loss = current_value - total_invested
         
         # Calculate from trades
         completed_trades = [t for t in trades if t.exit_price]
@@ -867,7 +928,14 @@ class PortfolioPerformanceView(APIView):
             'current_value': float(current_value),
             'total_profit_loss': float(total_profit_loss),
             'total_return': float(portfolio.total_return),
-            'holdings_count': holdings.count(),
+            'live_total_return': (
+                (current_value - float(portfolio.initial_capital))
+                / float(portfolio.initial_capital)
+                * 100
+                if portfolio.initial_capital
+                else 0
+            ),
+            'holdings_count': len(holdings),
             'total_trades': trades.count(),
             'completed_trades': len(completed_trades),
             'win_rate': (winning_trades / len(completed_trades) * 100) if completed_trades else 0,
@@ -935,10 +1003,45 @@ class PortfolioPerformanceView(APIView):
         })
 
 
+class WatchlistViewSet(viewsets.ModelViewSet):
+    """CRUD for the current user's watchlist."""
+
+    serializer_class = WatchlistSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Watchlist.objects.filter(user=self.request.user).select_related('stock')
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        entry, created = Watchlist.objects.get_or_create(
+            user=request.user,
+            stock=serializer.validated_data['stock'],
+        )
+        output = self.get_serializer(entry)
+        return Response(
+            output.data,
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+
+class WatchlistAlertViewSet(viewsets.ReadOnlyModelViewSet):
+    """Read-only list of the current user's watchlist alerts."""
+
+    serializer_class = WatchlistAlertSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return WatchlistAlert.objects.filter(
+            user=self.request.user
+        ).select_related('stock')
+
+
 class BacktestResultViewSet(viewsets.ReadOnlyModelViewSet):
     """
     ViewSet for viewing backtest results.
-    
+
     Read-only. Users can only view their own backtest results.
     """
     serializer_class = BacktestResultSerializer

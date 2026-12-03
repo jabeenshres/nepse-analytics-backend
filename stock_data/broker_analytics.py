@@ -9,7 +9,7 @@ Two views of the same floorsheet data:
 Pure DB aggregation, no HTTP, so the functions are directly unit-testable.
 """
 from django.db import connection
-from django.db.models import Avg, Count, Sum
+from django.db.models import Avg, Count, F, Sum
 
 from .models import FloorsheetData
 
@@ -21,25 +21,28 @@ def _as_float(value):
     return float(value) if value is not None else 0.0
 
 
-def _stocks_traded_map(start_date, end_date):
+def _stocks_traded_map(start_date, end_date, exclude_self_trades=True):
     """Exact distinct-stock count per broker across both sides of a trade.
 
     Done as one UNION query because a Django ORM group-by over two different
     broker columns would need two queries and a union that Django cannot annotate.
     """
+    self_trade_clause = (
+        " AND buyer_broker <> seller_broker" if exclude_self_trades else ""
+    )
     try:
         with connection.cursor() as cursor:
             cursor.execute(
-                """
+                f"""
                 SELECT broker, COUNT(DISTINCT stock_id)
                 FROM (
                     SELECT buyer_broker AS broker, stock_id
                     FROM stock_data_floorsheetdata
-                    WHERE transaction_date BETWEEN %s AND %s
+                    WHERE transaction_date BETWEEN %s AND %s{self_trade_clause}
                     UNION
                     SELECT seller_broker AS broker, stock_id
                     FROM stock_data_floorsheetdata
-                    WHERE transaction_date BETWEEN %s AND %s
+                    WHERE transaction_date BETWEEN %s AND %s{self_trade_clause}
                 ) AS combined
                 GROUP BY broker
                 """,
@@ -51,7 +54,13 @@ def _stocks_traded_map(start_date, end_date):
         return {}
 
 
-def compute_leaderboard(start_date, end_date, sort_by='turnover', limit=100):
+def compute_leaderboard(
+    start_date,
+    end_date,
+    sort_by='turnover',
+    limit=100,
+    exclude_self_trades=True,
+):
     """Return broker totals for the date range, ranked by ``sort_by``."""
     if sort_by not in SORT_OPTIONS:
         sort_by = 'turnover'
@@ -60,6 +69,8 @@ def compute_leaderboard(start_date, end_date, sort_by='turnover', limit=100):
         transaction_date__gte=start_date,
         transaction_date__lte=end_date,
     )
+    if exclude_self_trades:
+        base = base.exclude(buyer_broker=F('seller_broker'))
 
     buyers = base.values('buyer_broker').annotate(
         bought_qty=Sum('quantity'),
@@ -108,7 +119,9 @@ def compute_leaderboard(start_date, end_date, sort_by='turnover', limit=100):
         entry['sell_count'] = row['sell_count'] or 0
         entry['stocks_sold'] = row['stocks_sold'] or 0
 
-    exact_stocks = _stocks_traded_map(start_date, end_date)
+    exact_stocks = _stocks_traded_map(
+        start_date, end_date, exclude_self_trades=exclude_self_trades
+    )
 
     for entry in rows.values():
         entry['net_qty'] = entry['bought_qty'] - entry['sold_qty']
@@ -156,7 +169,12 @@ def compute_leaderboard(start_date, end_date, sort_by='turnover', limit=100):
 
 
 def compute_broker_detail(
-    broker, start_date, end_date, limit=10, metric='quantity'
+    broker,
+    start_date,
+    end_date,
+    limit=10,
+    metric='quantity',
+    exclude_self_trades=True,
 ):
     """Return one broker's summary, top positions and daily flow."""
     if metric not in METRICS:
@@ -166,6 +184,8 @@ def compute_broker_detail(
         transaction_date__gte=start_date,
         transaction_date__lte=end_date,
     )
+    if exclude_self_trades:
+        base = base.exclude(buyer_broker=F('seller_broker'))
 
     buys = base.filter(buyer_broker=broker).values(
         'stock__symbol', 'stock__security_name'

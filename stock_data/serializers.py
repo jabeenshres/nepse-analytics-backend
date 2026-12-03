@@ -2,7 +2,7 @@
 Serializers for stock data models.
 """
 from rest_framework import serializers, validators
-from .models import StockData, Stock, Portfolio, PortfolioHolding, Trade, BacktestResult
+from .models import StockData, Stock, Portfolio, PortfolioHolding, Trade, BacktestResult, Watchlist, WatchlistAlert
 
 
 class StockDataSerializer(serializers.ModelSerializer):
@@ -234,3 +234,23 @@ class BacktestResultSerializer(serializers.ModelSerializer):
             'parameters', 'created_at'
         ]
         read_only_fields = ['id', 'created_at']
+
+
+class WatchlistSerializer(serializers.ModelSerializer):
+    stock_symbol = serializers.CharField(source='stock.symbol', read_only=True)
+    stock_name = serializers.CharField(source='stock.security_name', read_only=True)
+    stock_type = serializers.CharField(source='stock.stock_type', read_only=True)
+
+    class Meta:
+        model = Watchlist
+        fields = ['id', 'stock', 'stock_symbol', 'stock_name', 'stock_type', 'created_at']
+        read_only_fields = ['id', 'created_at']
+
+
+class WatchlistAlertSerializer(serializers.ModelSerializer):
+    stock_symbol = serializers.CharField(source='stock.symbol', read_only=True)
+    stock_name = serializers.CharField(source='stock.security_name', read_only=True)
+
+    class Meta:
+        model = WatchlistAlert
+        fields = ['id', 'stock', 'stock_symbol', 'stock_name', 'alert_date', 'alert_type', 'message', 'created_at']
