@@ -14,6 +14,9 @@ predictions, LSTM or Random Forest were added.
 - Self-only brokers are included in the response with zero bought/sold/net but
   their self-trade quantities visible.
 - Summary includes `self_trade_qty`, `self_trade_amount` and `self_trade_count`.
+- Summary also exposes `gross_qty`, `gross_amount`, `qty_excl_self` and
+  `amount_excl_self` so the Broker Holdings totals can be reconciled against
+  the Floorsheet page.
 - New sort option: `sort_by=self`.
 - The `exclude_self_trades` toggle still controls whether self-trades are
   counted inside bought/sold/net; the Self columns are always populated.

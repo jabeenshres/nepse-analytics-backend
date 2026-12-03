@@ -664,8 +664,11 @@ def compute_broker_holdings(
         unique_sellers=Count('seller_broker', distinct=True),
     )
     raw_total_qty = raw_stats['total_qty'] or 0
+    raw_total_amount = raw_stats['total_amount'] or 0
+    raw_self_qty = raw_stats['self_qty'] or 0
+    raw_self_amount = raw_stats['self_amount'] or 0
     self_trade_pct = (
-        round(100.0 * (raw_stats['self_qty'] or 0) / raw_total_qty, 2)
+        round(100.0 * raw_self_qty / raw_total_qty, 2)
         if raw_total_qty else 0.0
     )
 
@@ -709,6 +712,11 @@ def compute_broker_holdings(
         'NEPSE floorsheet shows broker agency flow, not beneficial ownership - '
         'brokers trade on behalf of clients.'
     )
+    notes.append(
+        'Aggregate bought and sold quantities always match because every row has '
+        'one buyer and one seller. Self-trades are a subset of those rows; the '
+        'toggle controls whether they are counted inside the broker columns.'
+    )
     if self_stats:
         notes.append(
             'Self-trade columns count rows where buyer_broker == seller_broker. '
@@ -749,13 +757,15 @@ def compute_broker_holdings(
             'total_trades': raw_stats['total_trades'] or 0,
             'turnover_amount': round(raw_stats['total_amount'] or 0, 2),
             'gross_qty': raw_total_qty,
+            'gross_amount': round(raw_total_amount, 2),
+            'qty_excl_self': raw_total_qty - raw_self_qty,
+            'amount_excl_self': round(raw_total_amount - raw_self_amount, 2),
             'top_n_net': top_n_net,
             'top_n_count': len(top_by_abs_net),
             'self_trade_qty_pct': self_trade_pct,
             'self_trade_qty': raw_stats['self_qty'] or 0,
             'self_trade_amount': round(raw_stats['self_amount'] or 0, 2),
-            'self_trade_count': raw_stats['self_count'] or 0,
-            'self_trades_excluded': exclude_self_trades,
+            'self_trade_count': raw_stats['self_count'] or 0,            'self_trades_excluded': exclude_self_trades,
             'top_accumulator': (
                 {'broker': top_accumulator['broker'], 'net_qty': top_accumulator['net_qty']}
                 if top_accumulator else None
