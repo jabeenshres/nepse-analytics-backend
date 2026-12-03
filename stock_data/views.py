@@ -9,6 +9,7 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
+from django.core.cache import cache
 from django.db.models import Count, F, Max, Prefetch, Q, Window
 from django.db.models.functions import RowNumber
 from django.shortcuts import get_object_or_404
@@ -411,6 +412,14 @@ class LatestStockDataViewSet(viewsets.ViewSet):
         Returns:
             Paginated response with stock data
         """
+        cache_key = f"latest-stock-data:{request.get_full_path()}"
+        try:
+            cached = cache.get(cache_key)
+        except Exception:  # noqa: BLE001 - cache is best effort
+            cached = None
+        if cached is not None:
+            return Response(cached)
+
         search_query = request.query_params.get(SEARCH_PARAM)
         is_gainer = request.query_params.get(GAINER_PARAM)
         target_date_str = request.query_params.get(DATE_PARAM)
@@ -453,7 +462,13 @@ class LatestStockDataViewSet(viewsets.ViewSet):
         paginator = self.pagination_class()
         paginated_data = paginator.paginate_queryset(response_data, request)
 
-        return paginator.get_paginated_response(paginated_data)
+        response = paginator.get_paginated_response(paginated_data)
+        try:
+            # Short TTL: market rows can change during the trading session.
+            cache.set(cache_key, response.data, 20)
+        except Exception:  # noqa: BLE001 - cache is best effort
+            pass
+        return response
 
     def _get_target_date(self, date_str):
         """

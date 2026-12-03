@@ -447,6 +447,14 @@ class FloorsheetDataView(APIView):
             return default
 
     def get(self, request):
+        cache_key = f"floorsheet-data:{request.get_full_path()}"
+        try:
+            cached = cache.get(cache_key)
+        except Exception:  # noqa: BLE001 - cache is best effort
+            cached = None
+        if cached is not None:
+            return Response(cached)
+
         symbol = request.query_params.get('symbol')
 
         if not symbol:
@@ -578,7 +586,7 @@ class FloorsheetDataView(APIView):
         summary['unique_buyers'] = summary['unique_buyers'] or 0
         summary['unique_sellers'] = summary['unique_sellers'] or 0
 
-        return Response({
+        payload = {
             'symbol': stock.symbol,
             'security_name': stock.security_name,
             'stock_type': stock.stock_type,
@@ -596,7 +604,12 @@ class FloorsheetDataView(APIView):
             'has_previous': page > 1,
             'summary': summary,
             'transactions': rows,
-        })
+        }
+        try:
+            cache.set(cache_key, payload, 20)
+        except Exception:  # noqa: BLE001 - cache is best effort
+            pass
+        return Response(payload)
 
 
 class FloorsheetAnalysisView(APIView):

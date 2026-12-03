@@ -9,6 +9,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import AllowAny
+from django.core.cache import cache
 from django.db.models import Avg, Count, F, Max, Min, Sum, Window
 from django.db.models.functions import RowNumber, TruncMonth, TruncWeek
 
@@ -207,6 +208,14 @@ class NepseIndicesDataView(APIView):
     """
 
     def get(self, request):
+        cache_key = f"nepse-indices-data:{request.get_full_path()}"
+        try:
+            cached = cache.get(cache_key)
+        except Exception:  # noqa: BLE001 - cache is best effort
+            cached = None
+        if cached is not None:
+            return Response(cached)
+
         index_id = request.query_params.get('index_id')
         index_name = request.query_params.get('index_name')
         date_from = request.query_params.get('date_from')
@@ -280,12 +289,17 @@ class NepseIndicesDataView(APIView):
                 'total_transactions': record.total_transactions,
             })
         
-        return Response({
+        payload = {
             'total_count': total_count,
             'limit': limit,
             'offset': offset,
             'data': data
-        })
+        }
+        try:
+            cache.set(cache_key, payload, 30)
+        except Exception:  # noqa: BLE001 - cache is best effort
+            pass
+        return Response(payload)
 
 
 class NepseIndicesAnalysisView(APIView):
@@ -551,6 +565,14 @@ class NepseIndicesListView(APIView):
     """
 
     def get(self, request):
+        cache_key = "nepse-indices-list"
+        try:
+            cached = cache.get(cache_key)
+        except Exception:  # noqa: BLE001 - cache is best effort
+            cached = None
+        if cached is not None:
+            return Response(cached)
+
         indices_list = []
 
         # Two queries total: one grouped count, one windowed "latest row per
@@ -592,7 +614,12 @@ class NepseIndicesListView(APIView):
                 'turnover_volume': latest.turnover_volume if latest else None,
             })
         
-        return Response({
+        payload = {
             'total_indices': len(indices_list),
             'indices': indices_list
-        })
+        }
+        try:
+            cache.set(cache_key, payload, 30)
+        except Exception:  # noqa: BLE001 - cache is best effort
+            pass
+        return Response(payload)
